@@ -148,11 +148,71 @@ release_node() {
   api /node/stop "$NODE_KEY" "$(node -e 'process.stdout.write(JSON.stringify({label:process.env.HERMES_BACKUP_OWNER}))')" >/dev/null 2>&1 || true
 }
 
+# Hermes writes a redacted auth.json into its own backups, so an archive can never carry
+# the Nous Portal login by itself; `hermes import` then drops the credential store on
+# boot anyway. The live store is therefore mirrored into a file Hermes does not manage
+# (node-auth.json), which rides inside the archive, is unpacked again on restore and is
+# written back into the container once the new gateway is up.
+keep_auth() { # keep_auth <archive> — mirror the live store into the archive
+  local archive=$1 live=$WORK/auth-live.json store=$PROFILE/node-auth.json candidate=""
+  if docker exec -i "$NAME" cat /opt/data/auth.json >"$live" 2>/dev/null \
+     && node -e 'try{const a=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const p=a.providers||{},c=a.credential_pool||{};process.exit(Object.keys(p).length||Object.keys(c).length?0:1)}catch{process.exit(1)}' "$live"; then
+    candidate=$live
+  elif [[ -s "$store" ]]; then
+    candidate=$store
+  fi
+  [[ -n "$candidate" ]] || return 0
+  if [[ "$candidate" != "$store" ]]; then cp -f "$candidate" "$store" 2>/dev/null || return 0; fi
+  chmod 600 "$store" 2>/dev/null || true
+  python3 - "$archive" "$store" <<'PYAUTH' || true
+import shutil, sys, zipfile
+archive, store = sys.argv[1], sys.argv[2]
+payload = open(store, "rb").read()
+tmp = archive + ".embed"
+with zipfile.ZipFile(archive) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
+    for item in src.infolist():
+        if item.filename == "node-auth.json":
+            continue
+        out.writestr(item, src.read(item.filename))
+    out.writestr("node-auth.json", payload)
+shutil.move(tmp, archive)
+PYAUTH
+  return 0
+}
+restore_auth() { # restore_auth <archive> — unpack the carried store for re-injection
+  local archive=$1
+  [[ -s "$archive" ]] || return 0
+  python3 - "$archive" "$PROFILE/node-auth.json" <<'PYAUTH' || return 0
+import json, os, sys, zipfile
+archive, store = sys.argv[1], sys.argv[2]
+try:
+    with zipfile.ZipFile(archive) as z:
+        data = json.loads(z.read("node-auth.json"))
+except Exception:
+    raise SystemExit(0)
+if not data.get("providers") and not data.get("credential_pool"):
+    raise SystemExit(0)
+with open(store, "wb") as handle:
+    handle.write(json.dumps(data).encode())
+os.chmod(store, 0o600)
+print("carried provider credentials unpacked from the archive")
+PYAUTH
+}
+inject_auth() { # inject_auth — write the carried store into the live container
+  [[ -s "$PROFILE/node-auth.json" ]] || return 0
+  if docker exec -i "$NAME" sh -c "cat > /opt/data/auth.json && chown $(id -u):$(id -g) /opt/data/auth.json && chmod 600 /opt/data/auth.json" < "$PROFILE/node-auth.json" 2>/dev/null; then
+    echo "provider credentials re-injected into the profile"
+  else
+    echo "::warning::could not re-inject provider credentials"
+  fi
+}
+
 snapshot() {
   prune_omni
   if docker exec "$NAME" hermes backup -o /tmp/rolling.zip >/dev/null 2>&1 \
      && docker cp "$NAME:/tmp/rolling.zip" "$WORK/rolling.zip" >/dev/null 2>&1; then
     local fingerprint previous previous_id output remote_id
+    keep_auth "$WORK/rolling.zip"
     fingerprint=$(python3 - "$WORK/rolling.zip" <<'PY'
 import hashlib, struct, sys, zipfile
 h=hashlib.sha256()
@@ -171,23 +231,7 @@ PY
         echo "unchanged profile; verified remote copy retained"; return 0
       fi
     fi
-    # Hermes' import drops the OAuth credential store on every boot, so the same
-    # archive is also used to keep a copy under a name Hermes does not manage. It is
-    # re-injected into the container after the gateway is up (see below).
-    python3 - "$WORK/rolling.zip" "$PROFILE/node-auth.json" <<'PYAUTH' || true
-import json, sys, zipfile
-src, dst = sys.argv[1], sys.argv[2]
-try:
-    with zipfile.ZipFile(src) as z:
-        data = json.loads(z.read("auth.json"))
-except Exception:
-    raise SystemExit(0)
-if not data.get("providers") and not data.get("credential_pool"):
-    raise SystemExit(0)
-with open(dst, "w") as handle:
-    json.dump(data, handle)
-PYAUTH
-    chmod 600 "$PROFILE/node-auth.json" 2>/dev/null || true
+    # The carried store is already embedded by keep_auth; here the archive is uploaded.
     output=$(SOURCE_ZIP="$WORK/rolling.zip" node backup.mjs create --upload) || { echo "$output"; echo "::warning::backup upload failed"; return 1; }
     echo "$output"
     remote_id=$(printf "%s\n" "$output" | awk '/Remote backup verified/{print $4}' | tail -1)
@@ -252,6 +296,9 @@ if [[ -n "${RESTORE_ID:-}" ]]; then
     import --force $import_flags /tmp/restore.zip \
     || echo "::warning::the importer reported skipped files; continuing with what it restored"
   RESTORE_ZIP="$WORK/restore.zip"
+  # The importer only knows Hermes' own files, so the carried credential store is
+  # unpacked here, ready for the injection once this gateway is answering.
+  restore_auth "$WORK/restore.zip"
 else
   echo "no remote archive yet: starting with an empty profile"
 fi
@@ -458,13 +505,7 @@ done
 # The profile import intentionally drops provider credentials, so the copy kept by
 # the last snapshot is written back when the gateway is already running. Without it
 # every Nous Portal login dies at the next shift change.
-if [[ -s "$PROFILE/node-auth.json" ]]; then
-  if docker exec -i "$NAME" sh -c "cat > /opt/data/auth.json && chown $(id -u):$(id -g) /opt/data/auth.json && chmod 600 /opt/data/auth.json" < "$PROFILE/node-auth.json" 2>/dev/null; then
-    echo "provider credentials re-injected into the profile"
-  else
-    echo "::warning::could not re-inject provider credentials"
-  fi
-fi
+inject_auth
 echo "::endgroup::"
 
 echo "::group::tunnel"
@@ -536,10 +577,13 @@ if [[ "$STANDBY" == 1 ]]; then
             -v "$PROFILE:/opt/data" -v "$WORK/restore-late.zip:/tmp/restore.zip:ro" "$IMAGE" \
             import --force $import_flags /tmp/restore.zip >/dev/null; then
       RESTORE_ID=$LATEST_ID
+      restore_auth "$WORK/restore-late.zip"
       configure_profile
       docker restart "$NAME" >/dev/null 2>&1 || start_gateway
       for i in $(seq 1 40); do gateway_up && break; sleep 1; done
       if ! gateway_up; then echo "::error::gateway failed after restoring newest profile"; exit 1; fi
+      # The import of the newest archive wiped the live store again; put it back.
+      inject_auth
       SKIP_FINAL=0; SKIP_RELEASE=0
     else
       echo "::error::could not adopt newest archive; refusing to publish an older profile"
