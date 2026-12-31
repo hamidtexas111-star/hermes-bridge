@@ -1,0 +1,13 @@
+{
+  "name": "hermes-bridge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test worker.test.mjs omni.test.mjs hermes.test.mjs",
+    "test:supervisor": "bash node/tests/supervisor.test.sh"
+  },
+  "devDependencies": {
+    "miniflare": "4.20260730.0",
+    "wrangler": "4.177.0"
+  }
+}

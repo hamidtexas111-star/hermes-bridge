@@ -1,0 +1,118 @@
+name: Hermes node
+# Always-on runtime, built from short overlapping-free shifts.
+#
+# How continuity works:
+#   1. A shift runs for SHIFT_SECONDS (5h20m by default, under the 6h job ceiling).
+#   2. Before it exits it queues its successor, so the next shift starts immediately.
+#   3. A 30-minute schedule keeps one run pending in the concurrency queue at all
+#      times: if a shift is cancelled, killed or never starts, that pending run takes
+#      over within one tick, and it also replaces the successor if one already queued.
+#   4. All state is in Cloudflare (queue + encrypted archives), so a lost runner costs
+#      at most one BACKUP_EVERY window of memory, never the agent's identity.
+on:
+  workflow_dispatch:
+    inputs:
+      shift_seconds:
+        description: Shift length in seconds (max 19800)
+        default: '19200'
+      continuous:
+        description: Queue the next shift when this one ends
+        type: boolean
+        default: true
+      min_next_shift:
+        description: Values below this are replaced by the normal shift (loop guard)
+        default: '600'
+      standby:
+        description: Boot now and take over when the serving shift releases the address
+        default: 'false'
+      lane:
+        description: Concurrency lane; the warm successor always uses the other one
+        default: 'a'
+  schedule:
+    # Watchdog and crash recovery. GitHub delays and can drop cron runs, which is why
+    # the shift chain above is the primary mechanism and this is the safety net.
+    - cron: '*/5 * * * *'   # the shortest interval GitHub allows
+permissions:
+  contents: read
+  actions: write
+env:
+  WRANGLER_SEND_METRICS: 'false'
+  HERMES_IMAGE: nousresearch/hermes-agent@sha256:9f8dd7b15c93167a77a9fc0b72eca822d1ff35c322f5cdd0381c3bb18ca3d312
+  # github.event.inputs is the context that actually carries dispatch inputs
+  SHIFT_SECONDS: ${{ github.event.inputs.shift_seconds || '19200' }}
+  BACKUP_EVERY: '180'
+concurrency:
+  # Lanes keep exactly one *serving* shift per lane while letting a warm successor boot
+  # in the other lane. A shift only registers after the serving one releases the
+  # address, so the profile never has two writers.
+  group: hermes-node-${{ github.event.inputs.lane || 'a' }}
+  cancel-in-progress: false
+jobs:
+  node:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Install cloudflared
+        run: |
+          curl -fsSL -o /tmp/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+      - name: Run one shift
+        env:
+          BRIDGE_URL: ${{ vars.BRIDGE_URL }}
+          NODE_KEY: ${{ secrets.NODE_KEY }}
+          BRIDGE_KEY: ${{ secrets.BRIDGE_KEY }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          RECOVERY_KEY: ${{ secrets.RECOVERY_KEY }}
+          HERMES_WEBAPP_PASSWORD: ${{ secrets.HERMES_WEBAPP_PASSWORD }}
+          HERMES_WEBAPP_SECRET: ${{ secrets.HERMES_WEBAPP_SECRET }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_ID: ${{ secrets.OWNER_ID }}
+          OMNI_INITIAL_PASSWORD: ${{ secrets.OMNI_INITIAL_PASSWORD }}
+          OMNI_JWT_SECRET: ${{ secrets.OMNI_JWT_SECRET }}
+          OMNI_API_KEY_SECRET: ${{ secrets.OMNI_API_KEY_SECRET }}
+          OMNI_PUBLIC_URL: ${{ vars.OMNI_PUBLIC_URL }}
+          OMNI_GATEWAY_KEY: ${{ secrets.OMNI_GATEWAY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          LANE: ${{ github.event.inputs.lane || 'a' }}
+          STANDBY: ${{ github.event.inputs.standby == 'true' && '1' || '0' }}
+          CONTINUOUS: ${{ github.event.inputs.continuous == 'false' && '0' || '1' }}
+          MIN_NEXT: ${{ github.event.inputs.min_next_shift || '600' }}
+        run: bash node/run-node.sh
+      - name: Queue the next shift
+        # Only when this shift actually served traffic, so a crash at startup cannot
+        # become a hot loop of failing runs; the 30-minute schedule retries instead.
+        if: always() && (github.event_name == 'schedule' || github.event.inputs.continuous == 'true') && hashFiles('.node-ready') != '' && hashFiles('.node-successor') == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_SHIFT: ${{ github.event.inputs.shift_seconds || '19200' }}
+          MIN_NEXT: ${{ github.event.inputs.min_next_shift || '600' }}
+        run: |
+          # Guard against a hot loop: a short value (left over from a test run) is
+          # replaced by the normal shift length before it is propagated further.
+          if [ -z "$NEXT_SHIFT" ] || [ "$NEXT_SHIFT" -lt "${MIN_NEXT:-600}" ]; then NEXT_SHIFT=19200; fi
+          printf '{"ref":"main","inputs":{"shift_seconds":"%s","continuous":"true"}}' "$NEXT_SHIFT" > /tmp/body.json
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "authorization: Bearer $GH_TOKEN" -H 'accept: application/vnd.github+json' \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/node.yml/dispatches" \
+            --data-binary @/tmp/body.json)
+          echo "next shift dispatch -> $code"
+          [ "$code" = "204" ] || exit 1
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "### Hermes node"
+            echo ""
+            echo "- shift: $SHIFT_SECONDS s"
+            echo "- trigger: ${{ github.event_name }}"
+            echo "- status: ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

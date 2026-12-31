@@ -1,0 +1,24 @@
+name: Keepalive
+# GitHub disables scheduled workflows in public repositories after 60 days without
+# repository activity. This monthly no-op commit keeps the schedule alive so the
+# watchdog in node.yml never goes quiet.
+on:
+  schedule:
+    - cron: '7 4 1 * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  touch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Record activity
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ keepalive" >> .keepalive
+          git config user.name "hermes-keepalive"
+          git config user.email "keepalive@users.noreply.github.com"
+          git add .keepalive
+          git commit -m "Monthly keepalive" || exit 0
+          git push

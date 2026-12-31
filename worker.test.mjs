@@ -1,0 +1,357 @@
+import test,{before,after,beforeEach} from 'node:test';
+import assert from 'node:assert/strict';
+import {Miniflare} from 'miniflare';
+import fs from 'node:fs';
+let mf,db,attempts,fail;
+const sent=[];
+const KEY='k'.repeat(40);
+before(async()=>{
+  mf=new Miniflare({modules:true,scriptPath:'worker.mjs',compatibilityDate:'2026-06-01',d1Databases:['DB'],
+    bindings:{BACKUP_TOKEN:'x'.repeat(40),OWNER_ID:'20',BOT_TOKEN:'fake',WEBHOOK_SECRET:'hook',BRIDGE_KEY:KEY,NODE_KEY:'n'.repeat(40)},
+    outboundService:async req=>{
+      const u=new URL(req.url);
+      if(u.hostname!=='api.telegram.org'){
+        if(u.hostname==='demo-words.trycloudflare.com'){
+          if(u.pathname.startsWith('//'))return new Response('double slash',{status:400});
+          return new Response('proxied '+u.pathname+u.search,{headers:{'content-type':'text/plain'}});
+        }
+        if(u.hostname==='dead-tunnel.trycloudflare.com')return new Response('origin down',{status:530});
+        return new Response('not found',{status:404});
+      }
+      if(u.pathname.endsWith('/sendMessage')){attempts++;sent.push(JSON.parse(await req.text()).text);return Response.json({ok:!fail})}
+      return Response.json({ok:true});
+    }});
+  db=await mf.getD1Database('DB');
+  for(const s of fs.readFileSync('schema.sql','utf8').split(';'))if(s.trim())await db.prepare(s).run();
+});
+after(async()=>await mf?.dispose());
+beforeEach(async()=>{attempts=0;fail=false;await db.prepare('DELETE FROM jobs').run();await db.prepare('DELETE FROM nodes').run()});
+async function post(route,body={},headers={authorization:'Bearer '+KEY}){
+  const r=await mf.dispatchFetch('https://bridge.test/'+route,{method:'POST',headers,body:JSON.stringify(body)});
+  return {code:r.status,...await r.json()};
+}
+const push=(id=1,who=20,secret='hook')=>post('telegram',{update_id:id,message:{text:'یک آزمایش',from:{id:who},chat:{id:who,type:'private'}}},{'X-Telegram-Bot-Api-Secret-Token':secret});
+const postNode=async(route,body={},headers={authorization:'Bearer '+'n'.repeat(40)})=>{
+  const r=await mf.dispatchFetch('https://bridge.test/'+route,{method:'POST',headers,body:JSON.stringify(body)});
+  return {code:r.status,...await r.json()};
+};
+const claim=async()=>(await post('claim')).job;
+const expire=async()=>await db.prepare('UPDATE jobs SET until_ts=0').run();
+test('rejects unauthorized clients',async()=>{
+  assert.equal((await post('claim',{},{})).code,403);
+  assert.equal((await push(1,20,'bad')).code,403);
+  assert.ok((await push(1,22)).ignored);assert.equal(await claim(),null);
+});
+test('deduplicates Telegram retries and accepts Persian',async()=>{
+  await push();await push();assert.equal((await claim()).prompt,'یک آزمایش');
+  assert.equal((await db.prepare('SELECT count(*) n FROM jobs').first()).n,1);
+});
+test('only one active job under parallel claims',async()=>{
+  await push();await push(2);
+  assert.equal((await Promise.all([claim(),claim(),claim()])).filter(Boolean).length,1);
+});
+test('checkpoint survives crash and invalidates previous owner',async()=>{
+  await push();const j=await claim();assert.ok((await post('renew',j)).ok);
+  const c={...j,step:1,progress:'40/100'};
+  assert.ok((await post('checkpoint',c)).ok);assert.equal((await post('checkpoint',c)).code,409);
+  await expire();const fresh=await claim();assert.equal(fresh.progress,c.progress);
+  assert.equal((await post('finish',{...j,answer:'old'})).code,409);assert.equal(attempts,0);
+});
+test('three expirations stop crash loop',async()=>{
+  await push();for(let i=1;i<=3;i++){assert.equal((await claim()).attempt,i);await expire()}
+  assert.equal(await claim(),null);assert.equal((await db.prepare('SELECT state FROM jobs').first()).state,'blocked');
+});
+for(const f of [true,false])test('no repeat send after '+(f?'ambiguous failure':'success'),async()=>{
+  fail=f;await push();const p={...await claim(),answer:'آزمایش'};
+  assert.equal((await post('finish',p)).state,f?'verify':'done');
+  assert.equal((await post('finish',p)).code,409);assert.equal(attempts,1);assert.equal(await claim(),null);
+});
+test('recovery of interrupted delivery never resends',async()=>{
+  await push();await db.prepare("UPDATE jobs SET state='sending',changed=0").run();
+  assert.equal(await claim(),null);assert.equal((await db.prepare('SELECT state FROM jobs').first()).state,'verify');assert.equal(attempts,0);
+});
+import {processOne} from './client.mjs';
+test('client can recover a stored answer without re-running inference',async()=>{
+  await push();let count=0;
+  const model=async()=>{count++;return 'خروجی آزمایشی'};
+  const interrupt=async(path,b)=>{if(path==='finish')throw Error('simulated crash');return post(path,b)};
+  await assert.rejects(processOne(interrupt,model),/simulated crash/);
+  await expire();assert.equal(await processOne(post,model),'done');
+  assert.equal(count,1);assert.equal(attempts,1);
+});
+test('health endpoint checks schema',async()=>{
+ const r=await mf.dispatchFetch('https://bridge.test/health');
+ assert.deepEqual(await r.json(),{ok:true});
+});
+test('only accepts text from the owner in a private chat', async () => {
+  const headers={'X-Telegram-Bot-Api-Secret-Token':'hook'};
+  for(const chat of [{id:20,type:'group'},{id:21,type:'private'}]){
+    const r=await post('telegram',{update_id:9,message:{text:'skip',chat,from:{id:20}}},headers);
+    assert.ok(r.ignored);
+  }
+  assert.equal(await claim(),null);
+});
+test('completed work expires after a week, unresolved work stays available',async()=>{
+  await push(1); await push(2);
+  await db.prepare("UPDATE jobs SET state='done',changed=0 WHERE id=1").run();
+  await db.prepare("UPDATE jobs SET state='verify',changed=0 WHERE id=2").run();
+  assert.equal(await claim(),null);
+  const rows=(await db.prepare("SELECT id,state FROM jobs").all()).results;
+  assert.deepEqual(rows,[{id:2,state:'verify'}]);
+});
+test('full queue rejects new jobs without losing duplicate acknowledgements',async()=>{
+  await db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000)
+    INSERT INTO jobs(id,prompt) SELECT i,'test' FROM n`).run();
+  assert.equal((await push(1000)).ok,true);
+  assert.equal((await push(1001)).code,503);
+  assert.equal((await db.prepare('SELECT count(*) n FROM jobs').first()).n,1000);
+});
+test('oversized request with no declared length is rejected',async()=>{
+  const stream=new ReadableStream({start(controller){
+    for(let i=0;i<5;i++)controller.enqueue(new Uint8Array(16384));
+    controller.close();
+  }});
+  const r=await mf.dispatchFetch('https://bridge.test/status',{method:'POST',
+    headers:{authorization:'Bearer '+KEY},body:stream,duplex:'half'});
+  assert.equal(r.status,413);
+});
+
+// ---------- runtime node, front door and watchdog ----------
+const NODE_KEY='n'.repeat(40);
+const nodeHeaders={authorization:'Bearer '+NODE_KEY};
+const register=(url='https://demo-words.trycloudflare.com')=>mf.dispatchFetch('https://bridge.test/node/register',
+  {method:'POST',headers:nodeHeaders,body:JSON.stringify({url})});
+test('node registration needs the node key and only accepts https',async()=>{
+  assert.equal((await mf.dispatchFetch('https://bridge.test/node/register',
+    {method:'POST',body:JSON.stringify({url:'https://demo-words.trycloudflare.com'})})).status,403);
+  assert.equal((await mf.dispatchFetch('https://bridge.test/node/register',
+    {method:'POST',headers:{authorization:'Bearer '+KEY},body:'{}'})).status,403);
+  assert.equal((await mf.dispatchFetch('https://bridge.test/node/register',{method:'POST',
+    headers:nodeHeaders,body:JSON.stringify({url:'http://plain.example'})})).status,400);
+  assert.equal((await mf.dispatchFetch('https://bridge.test/node/register',{method:'POST',
+    headers:nodeHeaders,body:JSON.stringify({url:'https://a.example/?x=1'})})).status,400);
+});
+test('front door proxies to the registered node and survives a stale heartbeat',async()=>{
+  await db.prepare('DELETE FROM nodes').run();
+  assert.equal((await mf.dispatchFetch('https://bridge.test/api/status')).status,503);
+  assert.equal((await register()).status,200);
+  const res=await mf.dispatchFetch('https://bridge.test/whatever/path?q=1',{headers:{'cf-connecting-ip':'1.2.3.4'}});
+  assert.equal(res.status,200);
+  assert.equal(await res.text(),'proxied /whatever/path?q=1');
+  await db.prepare('UPDATE nodes SET heartbeat=0').run();
+  assert.equal((await mf.dispatchFetch('https://bridge.test/api/status')).status,503);
+  await db.prepare('DELETE FROM nodes').run();
+});
+test('a shift can announce that it is leaving, and a dead tunnel answers 503 at once',async()=>{
+  await register();
+  assert.equal((await mf.dispatchFetch('https://bridge.test/node/stop',{method:'POST',headers:nodeHeaders,body:'{}'})).status,200);
+  assert.equal((await mf.dispatchFetch('https://bridge.test/api/status')).status,503);
+  await register('https://dead-tunnel.trycloudflare.com');
+  const dead=await mf.dispatchFetch('https://bridge.test/x');
+  assert.equal(dead.status,503);
+  assert.equal((await dead.json()).error,'node offline');
+  // a live node puts itself back on the next heartbeat
+  await mf.dispatchFetch('https://bridge.test/node/heartbeat',{method:'POST',headers:nodeHeaders,
+    body:JSON.stringify({url:'https://demo-words.trycloudflare.com',label:'99'})});
+  assert.equal((await mf.dispatchFetch('https://bridge.test/api/status')).status,200);
+  await db.prepare('DELETE FROM nodes').run();
+});
+test('node heartbeat refreshes the lease',async()=>{
+  await register();
+  await db.prepare('UPDATE nodes SET heartbeat=0').run();
+  assert.equal((await mf.dispatchFetch('https://bridge.test/node/heartbeat',{method:'POST',headers:nodeHeaders,body:'{}'})).status,200);
+  const info=await (await mf.dispatchFetch('https://bridge.test/node',{method:'POST',headers:nodeHeaders,body:'{}'})).json();
+  assert.equal(info.node.stale,false);
+  await db.prepare('DELETE FROM nodes').run();
+});
+test('long answers are delivered as several messages',async()=>{
+  sent.length=0;
+  await push();
+  const job={...await claim(),answer:'سطر\n'.repeat(2200)};
+  assert.equal((await post('finish',job)).state,'done');
+  assert.ok(sent.length>=2&&sent.length<=3);
+  assert.ok(sent.every(t=>t.length<=3900));
+});
+
+import {randomBytes} from 'node:crypto';
+import {storeClient,seal,openArchive,hash} from './backup.mjs';
+const storeKey='x'.repeat(40);
+const testStore=(transport=(u,o)=>mf.dispatchFetch(u,o))=>storeClient('https://bridge.test',storeKey,transport);
+const vaultReq=(path,method,bytes=1,token=storeKey)=>mf.dispatchFetch('https://bridge.test/backups'+path,{
+  method,headers:{authorization:'Bearer '+token,'X-Archive-Bytes':String(bytes)}});
+const emptyStore=async()=>await db.prepare('DELETE FROM snapshots').run();
+test('a sending job blocks the following job until delivery is resolved',async()=>{
+  await push();await push(2);
+  await db.prepare("UPDATE jobs SET state='sending' WHERE id=1").run();
+  assert.equal(await claim(),null);
+  await db.prepare("UPDATE jobs SET changed=0 WHERE id=1").run();
+  assert.equal((await claim()).id,2);
+});
+test('queue key cannot read backups and backup key cannot claim jobs',async()=>{
+  assert.equal((await vaultReq('','GET',1,'test')).status,403);
+  assert.equal((await post('claim',{}, {authorization:'Bearer '+storeKey})).code,403);
+  assert.equal((await vaultReq('/'+'b'.repeat(64)+'/start','POST',50331649)).status,413);
+});
+test('authenticated encrypted multi-part upload and recovery through Worker',async()=>{
+  await emptyStore();
+  const key=randomBytes(32),plain=randomBytes(530001),packet=seal(plain,key);
+  const c=testStore(),id=await c.upload(packet,key);
+  assert.equal(await c.upload(packet,key),id);
+  const rows=await c.list();
+  assert.equal(rows.length,1);
+  const restored=await c.download(id,rows[0].bytes);
+  assert.ok(openArchive(restored,key).equals(plain));
+  assert.throws(()=>openArchive(restored,randomBytes(32)));
+  restored[200]^=1;
+  assert.throws(()=>openArchive(restored,key));
+});
+test('incomplete upload cannot displace a complete version or grow unbounded',async()=>{
+  await emptyStore();const key=randomBytes(32),c=testStore();
+  const id=await c.upload(seal(randomBytes(128),key),key);
+  const p='/'+hash(randomBytes(32));
+  assert.equal((await vaultReq(p+'/start','POST')).status,200);
+  assert.equal((await vaultReq(p+'/commit','POST')).status,409);
+  assert.equal((await vaultReq('/'+hash(randomBytes(32))+'/start','POST')).status,409);
+  assert.deepEqual((await c.list()).map(x=>x.id),[id]);
+  await db.prepare('UPDATE snapshots SET created=0 WHERE ready=0').run();
+  await c.upload(seal(randomBytes(128),key),key);
+  assert.equal((await c.list()).length,2);
+});
+test('readback corruption stops promotion and retry resumes without duplicate chunks',async()=>{
+  await emptyStore();const key=randomBytes(32),packet=seal(randomBytes(100),key);
+  const bad=testStore((u,o)=>o.method==='GET'?new Response(Buffer.alloc(packet.length)):mf.dispatchFetch(u,o));
+  await assert.rejects(bad.upload(packet,key));
+  assert.equal((await testStore().list()).length,0);
+  await testStore().upload(packet,key);
+  assert.equal((await db.prepare('SELECT count(*) n FROM snapshot_parts').first()).n,1);
+});
+test('rotation keeps three latest complete backups and removes expired parts',async()=>{
+  await emptyStore();const key=randomBytes(32),c=testStore(),ids=[];
+  for(let i=0;i<5;i++)ids.unshift(await c.upload(seal(randomBytes(12),key),key));
+  assert.deepEqual((await c.list()).map(x=>x.id),ids.slice(0,3));
+  assert.equal((await db.prepare('SELECT count(*) n FROM snapshot_parts').first()).n,3);
+  assert.equal((await vaultReq('/'+ids[0]+'/0','PUT')).status,409);
+});
+test('a configured Worker is required for backup access and secrets cannot be reused',async()=>{
+  const mod=(await import('./worker.mjs')).default;
+  const req=new Request('https://bridge.test/backups',{headers:{authorization:'Bearer '+storeKey}});
+  assert.equal((await mod.fetch(req,{})).status,403);
+  const duplicate=new Miniflare({modules:true,scriptPath:'worker.mjs',compatibilityDate:'2026-06-01',bindings:{BRIDGE_KEY:storeKey,BACKUP_TOKEN:storeKey}});
+  try {
+    assert.equal((await duplicate.dispatchFetch(req.url,{headers:{authorization:'Bearer '+storeKey}})).status,403);
+  }finally{await duplicate.dispose()}
+});
+test('a chunk with the wrong size cannot become a recovery point',async()=>{
+  await emptyStore();
+  const p='/'+hash(randomBytes(32));
+  await vaultReq(p+'/start','POST',8);
+  for(const size of [7,9]){
+    const r=await mf.dispatchFetch('https://bridge.test/backups'+p+'/0',{method:'PUT',body:randomBytes(size),headers:{authorization:'Bearer '+storeKey}});
+    assert.ok([400,413].includes(r.status));
+  }
+  assert.equal((await vaultReq(p+'/commit','POST')).status,409);
+  assert.deepEqual(await testStore().list(),[]);
+});
+
+test('the node can publish a second address for the router panel',async()=>{
+  await db.prepare('DELETE FROM nodes').run();
+  const reg=await postNode('node/register',{url:'https://demo-words.trycloudflare.com',omni:'https://omni-words.trycloudflare.com/panel/',label:'run1'});
+  assert.ok(reg.ok);assert.equal(reg.omni,'https://omni-words.trycloudflare.com');
+  let n=(await postNode('node',{})).node;
+  assert.equal(n.omni_url,'https://omni-words.trycloudflare.com');
+  // a heartbeat that forgets the panel keeps the known address
+  await postNode('node/heartbeat',{url:'https://demo-words.trycloudflare.com',label:'run1'});
+  n=(await postNode('node',{})).node;
+  assert.equal(n.omni_url,'https://omni-words.trycloudflare.com');
+  // an explicit empty value clears it, and stopping the node clears everything
+  await postNode('node/heartbeat',{url:'https://demo-words.trycloudflare.com',omni:'',label:'run1'});
+  assert.equal((await postNode('node',{})).node.omni_url,null);
+  await postNode('node/stop',{label:'run1'});
+  assert.equal((await postNode('node',{})).node,null);
+  await postNode('node/register',{url:'https://demo-words.trycloudflare.com',omni:'http://plain.example'});
+  assert.equal((await postNode('node',{})).node.omni_url,null,'only https addresses are accepted');
+});
+
+test('state summarises the fleet without leaking the tunnel address',async()=>{
+  await postNode('node/register',{url:'https://demo-words.trycloudflare.com',omni:'https://omni.example.com',label:'run42'});
+  await db.prepare("INSERT INTO snapshots(id,bytes,created,ready) VALUES('abcdef1234567890',1234,7,1)").run();
+  const r=await mf.dispatchFetch('https://bridge.test/state');
+  const body=await r.json();
+  assert.equal(r.status,200);assert.equal(body.ok,true);
+  assert.equal(body.node.fresh,true);assert.equal(body.node.panel,true);
+  assert.equal(body.node.label,'run42');
+  assert.deepEqual(body.backup,{id:'abcdef12',bytes:1234,created:7});
+  assert.equal(JSON.stringify(body).includes('trycloudflare'),false);
+  await postNode('node/stop',{label:'run42'});
+  assert.equal((await (await mf.dispatchFetch('https://bridge.test/state')).json()).node,null);
+  await db.prepare('DELETE FROM snapshots').run();
+});
+
+test('a restarting container answers with a clean retryable error',async()=>{
+  const mf2=new Miniflare({modules:true,scriptPath:'worker.mjs',compatibilityDate:'2026-06-01',d1Databases:['DB'],
+    bindings:{BACKUP_TOKEN:'x'.repeat(40),OWNER_ID:'20',BOT_TOKEN:'fake',WEBHOOK_SECRET:'hook',BRIDGE_KEY:KEY,NODE_KEY:'n'.repeat(40)},
+    outboundService:async()=>new Response('bad gateway',{status:502})});
+  try{
+    const db2=await mf2.getD1Database('DB');
+    for(const s of fs.readFileSync('schema.sql','utf8').split(';'))if(s.trim())await db2.prepare(s).run();
+    const init={method:'POST',headers:{authorization:'Bearer '+'n'.repeat(40)},body:JSON.stringify({url:'https://demo-words.trycloudflare.com'})};
+    const reg=await mf2.dispatchFetch('https://bridge.test/node/register',init);
+    assert.ok(reg.ok,'registration accepted');
+    const r=await mf2.dispatchFetch('https://bridge.test/login');
+    assert.equal(r.status,503);
+    assert.equal((await r.json()).error,'node restarting');
+    assert.ok(await db2.prepare('SELECT id FROM nodes WHERE id=1').first(),'the node stays registered');
+  }finally{await mf2.dispose()}
+});
+
+test('a different runner cannot register, renew or release a fresh owner',async()=>{
+  const url='https://demo-words.trycloudflare.com';
+  const first=await postNode('node/register',{url,label:'owner-a'});assert.equal(first.code,200);
+  assert.equal((await postNode('node/register',{url,label:'owner-b'})).code,409);
+  assert.equal((await postNode('node/heartbeat',{url,label:'owner-b'})).code,409);
+  assert.equal((await postNode('node/stop',{label:'owner-b'})).code,409);
+  assert.equal((await postNode('node/stop',{})).code,409);
+  assert.equal((await postNode('node',{})).node.label,'owner-a');
+  await db.prepare('UPDATE nodes SET heartbeat=0').run();
+  assert.equal((await postNode('node/register',{url,label:'owner-b'})).code,200);
+  assert.equal((await postNode('node/stop',{label:'owner-a'})).code,409);
+  assert.equal((await postNode('node/stop',{label:'owner-b'})).code,200);
+});
+
+test('R2 mirror is encrypted, independently recoverable and quota-bounded',async()=>{
+  const isolated=new Miniflare({modules:true,scriptPath:'worker.mjs',compatibilityDate:'2026-06-01',d1Databases:['DB'],r2Buckets:['VAULT'],bindings:{BACKUP_TOKEN:storeKey,BRIDGE_KEY:KEY,NODE_KEY:NODE_KEY}});
+  try{
+    const db2=await isolated.getD1Database('DB');
+    for(const s of fs.readFileSync('schema.sql','utf8').split(';'))if(s.trim())await db2.prepare(s).run();
+    const client=storeClient('https://bridge.test',storeKey,(u,o)=>isolated.dispatchFetch(u,o));
+    const key=randomBytes(32),plain=randomBytes(320000),packet=seal(plain,key);
+    const id=await client.upload(packet,key);
+    let health;
+    for(let i=0;i<30;i++){health=await (await isolated.dispatchFetch('https://bridge.test/r2-health')).json();if(health.copies===1)break;await new Promise(r=>setTimeout(r,100))}
+    assert.equal(health.copies,1);assert.equal(health.bytes,packet.length);assert.equal(health.cap_bytes,7*48*1024*1024);
+    const bucket=await isolated.getR2Bucket('VAULT'),objects=await bucket.list();
+    assert.equal(objects.objects.length,1);assert.match(objects.objects[0].key,/^backups\/slot-[0-3]\.hbr$/);
+    const raw=Buffer.from(await (await bucket.get(objects.objects[0].key)).arrayBuffer());assert.equal(hash(raw),id);assert.deepEqual(raw,packet);
+    await db2.prepare('DELETE FROM snapshots').run();
+    const [meta]=await client.list();assert.equal(meta.id,id);assert.equal(meta.backend,'r2');
+    assert.ok(openArchive(await client.download(id,meta.bytes),key).equals(plain));
+    const reg=await isolated.dispatchFetch('https://bridge.test/node/register',{method:'POST',headers:{authorization:'Bearer '+NODE_KEY},body:JSON.stringify({url:'https://demo-words.trycloudflare.com',label:'omni-owner'})});assert.equal(reg.status,200);
+    const omniPlain=Buffer.from('synthetic router profile, not real secrets'),omniPacket=seal(omniPlain,key),omniId=hash(omniPacket);
+    const omniURL='https://bridge.test/omni-backups/'+omniId;
+    const omniHeaders={authorization:'Bearer '+storeKey,'X-Archive-Bytes':String(omniPacket.length),'X-Runner-Label':'wrong-owner'};
+    assert.equal((await isolated.dispatchFetch(omniURL,{method:'PUT',body:omniPacket,headers:omniHeaders})).status,409);
+    omniHeaders['X-Runner-Label']='omni-owner';
+    const uploaded=await isolated.dispatchFetch(omniURL,{method:'PUT',body:omniPacket,headers:omniHeaders});assert.equal(uploaded.status,200);
+    const restored=await isolated.dispatchFetch(omniURL,{headers:{authorization:'Bearer '+storeKey}});assert.equal(restored.status,200);
+    assert.ok(openArchive(Buffer.from(await restored.arrayBuffer()),key).equals(omniPlain));
+    assert.equal((await isolated.dispatchFetch(omniURL,{headers:{authorization:'Bearer '+KEY}})).status,403);
+    const health2=await (await isolated.dispatchFetch('https://bridge.test/r2-health')).json();assert.equal(health2.omni_copies,1);
+    const month=new Date().toISOString().slice(0,7);
+    await db2.prepare('INSERT OR REPLACE INTO control(k,v) VALUES(?,?)').bind('r2:budget:read:'+month,'100000').run();
+    const denied=await isolated.dispatchFetch('https://bridge.test/backups/'+id+'/0?source=r2',{headers:{authorization:'Bearer '+storeKey}});
+    assert.equal(denied.status,429);
+    await db2.prepare('INSERT OR REPLACE INTO control(k,v) VALUES(?,?)').bind('r2:budget:write:'+month,'50000').run();
+    await client.upload(seal(randomBytes(128),key),key);
+    assert.equal((await bucket.list()).objects.length,2,'write cap blocks a new R2 object; D1 still works');
+  }finally{await isolated.dispose()}
+});

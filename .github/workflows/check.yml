@@ -1,0 +1,114 @@
+name: Bridge checks and manual deployment
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        type: boolean
+        description: Deploy Worker and initialize D1
+        default: false
+permissions:
+  contents: read
+env:
+  WRANGLER_SEND_METRICS: 'false'
+  WRANGLER_HIDE_BANNER: 'true'
+  # The container integration test pulls a large image. Enable it deliberately by
+  # setting the repository variable RUN_HERMES_IT=1 when you want a full check.
+  TEST_HERMES: ${{ vars.RUN_HERMES_IT }}
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+      - name: Validate runtime syntax and recovered config migration
+        run: |
+          bash -n node/run-node.sh
+          python3 - <<'PY'
+          import os, pathlib, subprocess, sys, tempfile
+          script = pathlib.Path("node/run-node.sh").read_text()
+          migration = script.split("<<'PY' || return 1\n", 1)[1].split("\nPY\n", 1)[0]
+          with tempfile.TemporaryDirectory() as d:
+              cfg = pathlib.Path(d) / "config.yaml"
+              old = "custom: keep\nmodel:\n  base_url: http://127.0.0.1:20128/v1\n  default: my-model\n"
+              cfg.write_text(old)
+              subprocess.run([sys.executable, "-c", migration, str(cfg), "20128"], check=True)
+              assert cfg.read_text() == old.replace("127.0.0.1", "omniroute")
+              assert os.stat(cfg).st_mode & 0o077 == 0
+              unchanged = "model:\n  base_url: https://example.invalid/v1\n  default: other-model\n"
+              cfg.write_text(unchanged)
+              subprocess.run([sys.executable, "-c", migration, str(cfg), "20128"], check=True)
+              assert cfg.read_text() == unchanged
+          PY
+      - name: Test live SQLite recovery and private inference proxy
+        run: |
+          node node/omni-state.mjs self-test
+          python3 - <<'PY'
+          import pathlib, subprocess, socket, threading, time, urllib.request, urllib.error
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          script=pathlib.Path("node/run-node.sh").read_text()
+          marker='<<\'JS\' &\n'
+          code=script.split(marker,1)[1].split("\nJS\n",1)[0]
+          subprocess.run(["node","--check","--input-type=commonjs"],input=code,text=True,check=True)
+          class Dummy(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200);self.end_headers();self.wfile.write(b"synthetic dashboard")
+              def log_message(self,*a): pass
+          upstream=ThreadingHTTPServer(("127.0.0.1",0),Dummy)
+          threading.Thread(target=upstream.serve_forever,daemon=True).start()
+          with socket.socket() as sock:
+              sock.bind(("127.0.0.1",0)); port=sock.getsockname()[1]
+          proxy=subprocess.Popen(["node","--input-type=commonjs","-",str(upstream.server_port),str(port)],stdin=subprocess.PIPE,text=True)
+          try:
+              proxy.stdin.write(code);proxy.stdin.close()
+              origin="http://127.0.0.1:"+str(port)
+              for attempt in range(50):
+                  try:
+                      assert urllib.request.urlopen(origin+"/login",timeout=1).read()==b"synthetic dashboard";break
+                  except OSError: time.sleep(.1)
+              else: raise RuntimeError("proxy not ready")
+              for suffix in ("/v1/models","/%76%31/models","/api/v1/chat/completions"):
+                  try: urllib.request.urlopen(origin+suffix,timeout=2);raise AssertionError("inference endpoint exposed")
+                  except urllib.error.HTTPError as e: assert e.code in (400,403)
+              print("Panel forwards normally; unauthenticated inference route blocked")
+          finally:
+              proxy.terminate();proxy.wait(timeout=5);upstream.shutdown()
+          PY
+      - run: node deploy.mjs --dry-run
+      - name: Show deployment targets
+        run: |
+          echo "Planned Worker name — hermes-bridge-$GITHUB_REPOSITORY_ID" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Planned D1 name — hermes-bridge-$GITHUB_REPOSITORY_ID-db" >> "$GITHUB_STEP_SUMMARY"
+  deploy:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    concurrency: bridge-production
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Deploy bridge
+        run: node deploy.mjs
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          BRIDGE_KEY: ${{ secrets.BRIDGE_KEY }}
+          OWNER_ID: ${{ secrets.OWNER_ID }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
