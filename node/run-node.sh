@@ -389,7 +389,18 @@ echo "::group::gateway"
 cleanup_container
 start_gateway() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
+  # Provider credentials are referenced as key_env in the profile config. Hermes
+  # rewrites .env on boot and drops provider keys it does not manage, so they are
+  # also handed to the process environment, where key_env resolves them first.
+  local provider_env=()
+  if [[ -f "$PROFILE/.env" ]]; then
+    while IFS= read -r line; do
+      [[ "$line" =~ ^(HERMES_PROVIDER_[A-Z0-9_]*_API_KEY)=(.*)$ ]] || continue
+      [[ -n "${BASH_REMATCH[2]}" ]] && provider_env+=(-e "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}")
+    done < "$PROFILE/.env"
+  fi
   docker run -d --name "$NAME" --restart no --network "$RUNTIME_NETWORK" \
+    ${provider_env[@]+"${provider_env[@]}"} \
     -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
     -e API_SERVER_HOST=0.0.0.0 \
     -e HERMES_DASHBOARD_BASIC_AUTH_USERNAME="${WEBAPP_USER:-admin}" \
