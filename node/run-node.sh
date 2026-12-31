@@ -288,6 +288,25 @@ if not duplicates(merged) <= duplicates(text):
 (live.with_name('config.yaml.pre-migration')).write_text(text, encoding='utf-8')
 live.write_text(merged, encoding='utf-8')
 print('merged migrated sections: ' + ', '.join(want))
+# Provider keys live in .env; the import keeps the host .env and can drop the archived
+# provider credentials, which would leave the merged providers without a key. Only keys
+# the host does not define are added, so nothing this machine set is overwritten.
+env = live.with_name('.env')
+if env.exists():
+    try:
+        with zipfile.ZipFile(archive) as z:
+            archived = z.read('.env').decode('utf-8', 'replace')
+    except Exception:
+        archived = ''
+    if archived:
+        current = env.read_text(encoding='utf-8')
+        have = set(re.findall(r'(?m)^([A-Za-z_][A-Za-z0-9_]*)', current))
+        extra = [line for line in archived.splitlines()
+                 if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', line) and line.split('=', 1)[0] not in have]
+        if extra:
+            env.with_name('.env.pre-migration').write_text(current, encoding='utf-8')
+            env.write_text(current.rstrip('\n') + '\n' + '\n'.join(extra) + '\n', encoding='utf-8')
+            print('restored %d archived provider key(s) into .env' % len(extra))
 PY
 }
 
