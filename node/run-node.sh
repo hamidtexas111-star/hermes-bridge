@@ -223,7 +223,7 @@ if [[ -n "${RESTORE_ID:-}" ]]; then
   # The flags are documented for exactly this move; older images ignore the check.
   import_flags=""
   if docker run --rm "$IMAGE" import --help 2>/dev/null | grep -q -- '--messaging-off'; then
-    import_flags="${IMPORT_FLAGS:---keep-host --messaging-off --routines-paused}"
+    import_flags="${IMPORT_FLAGS:---messaging-off --routines-paused}"
   else
     echo "::warning::image does not know the import safety flags; importing the archive as-is"
   fi
@@ -249,6 +249,27 @@ if bridge:
     # A profile migrated from an older host still points the dashboard (and any
     # webhook URL) at that host's dead tunnel; pin it to this deployment's origin.
     updated = re.sub(r'https://[A-Za-z0-9.\-]*go\.altare\.global', bridge, updated)
+    # A profile made on a bare host listens on 127.0.0.1 there; inside the runtime
+    # container the published port only reaches 0.0.0.0.
+    inside = False
+    seen = set()
+    pinned = []
+    for line in updated.splitlines(True):
+        if re.match(r'^webapp:\s*(#.*)?$', line):
+            inside = True
+            pinned.append(line)
+            continue
+        if inside and re.match(r'^\S', line):
+            inside = False
+        elif inside:
+            m = re.match(r'^(\s+)(host|port|public_url):.*$', line)
+            if m:
+                values = {'host': '0.0.0.0', 'port': '9120', 'public_url': '"' + bridge + '"'}
+                pinned.append('%s%s: %s\n' % (m.group(1), m.group(2), values[m.group(2)]))
+                seen.add(m.group(2))
+                continue
+        pinned.append(line)
+    updated = ''.join(pinned)
 if updated != original:
     fd, name = tempfile.mkstemp(prefix='.config-', dir=path.parent)
     try:
