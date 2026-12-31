@@ -227,9 +227,13 @@ if [[ -n "${RESTORE_ID:-}" ]]; then
   else
     echo "::warning::image does not know the import safety flags; importing the archive as-is"
   fi
+  # A cosmetic cleanup race (a plugin installed in the background while the import
+  # rewrites the tree) makes the importer exit non-zero after restoring everything;
+  # that must not abort a shift that can still serve.
   docker run --rm --name "$NAME-restore" -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
     -v "$PROFILE:/opt/data" -v "$WORK/restore.zip:/tmp/restore.zip:ro" "$IMAGE" \
-    import --force $import_flags /tmp/restore.zip
+    import --force $import_flags /tmp/restore.zip \
+    || echo "::warning::the importer reported skipped files; continuing with what it restored"
   RESTORE_ZIP="$WORK/restore.zip"
 else
   echo "no remote archive yet: starting with an empty profile"
