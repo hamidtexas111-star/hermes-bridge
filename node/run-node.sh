@@ -223,16 +223,70 @@ if [[ -n "${RESTORE_ID:-}" ]]; then
   # The flags are documented for exactly this move; older images ignore the check.
   import_flags=""
   if docker run --rm "$IMAGE" import --help 2>/dev/null | grep -q -- '--messaging-off'; then
-    import_flags="${IMPORT_FLAGS:---messaging-off --routines-paused}"
+    import_flags="${IMPORT_FLAGS:---keep-host --messaging-off --routines-paused}"
   else
     echo "::warning::image does not know the import safety flags; importing the archive as-is"
   fi
   docker run --rm --name "$NAME-restore" -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
     -v "$PROFILE:/opt/data" -v "$WORK/restore.zip:/tmp/restore.zip:ro" "$IMAGE" \
     import --force $import_flags /tmp/restore.zip
+  RESTORE_ZIP="$WORK/restore.zip"
 else
   echo "no remote archive yet: starting with an empty profile"
 fi
+# hermes import --keep-host keeps this machine's host config, which is what we want for
+# the listener and the tunnel, but it also drops the archived model/provider setup. The
+# router entry and the model choice are the part of a profile that makes the agent work,
+# so they are merged back from the same archive (and only those keys).
+merge_migrated_config() { # merge_migrated_config <archive>
+  [[ -s "$PROFILE/config.yaml" && -f "$1" ]] || return 0
+  python3 - "$1" "$PROFILE/config.yaml" <<'PY'
+import re, sys, zipfile
+from pathlib import Path
+archive, live = sys.argv[1], Path(sys.argv[2])
+TAKE = ('model', 'model_aliases', 'model_catalog', 'providers')
+def blocks(text):
+    found, current, buf = {}, None, []
+    for line in text.splitlines(True):
+        m = re.match(r'^([A-Za-z_][\w-]*):(\s|$)', line)
+        if m:
+            if current:
+                found[current] = ''.join(buf)
+            current, buf = m.group(1), [line]
+        elif current is not None:
+            buf.append(line)
+    if current:
+        found[current] = ''.join(buf)
+    return found
+def duplicates(text):
+    keys = re.findall(r'(?m)^([A-Za-z_][\w-]*):', text)
+    return {k for k in keys if keys.count(k) > 1}
+try:
+    with zipfile.ZipFile(archive) as z:
+        src = z.read('config.yaml').decode('utf-8', 'replace')
+except Exception:
+    print('no archived configuration to merge')
+    raise SystemExit(0)
+text = live.read_text(encoding='utf-8')
+want = [k for k in TAKE if k in blocks(src)]
+if not want:
+    raise SystemExit(0)
+merged = text
+for key in want:
+    block = blocks(src)[key]
+    if key in blocks(text):
+        merged = merged.replace(blocks(text)[key], block, 1)
+    else:
+        merged = merged.rstrip('\n') + '\n\n' + block.rstrip('\n') + '\n'
+if not duplicates(merged) <= duplicates(text):
+    print('migrated configuration would duplicate a section; keeping the host configuration')
+    raise SystemExit(1)
+(live.with_name('config.yaml.pre-migration')).write_text(text, encoding='utf-8')
+live.write_text(merged, encoding='utf-8')
+print('merged migrated sections: ' + ', '.join(want))
+PY
+}
+
 configure_profile() {
   # Preserve the complete recovered configuration. Only migrate the old generated router address.
   if [[ -s "$PROFILE/config.yaml" ]]; then
@@ -270,6 +324,8 @@ if bridge:
                 continue
         pinned.append(line)
     updated = ''.join(pinned)
+    if not re.search(r'(?m)^webapp:', updated):
+        updated = updated.rstrip('\n') + '\n\nwebapp:\n  enabled: true\n  host: 0.0.0.0\n  port: 9120\n  public_url: "' + bridge + '"\n'
 if updated != original:
     fd, name = tempfile.mkstemp(prefix='.config-', dir=path.parent)
     try:
@@ -300,6 +356,7 @@ YAML
 chmod 600 "$PROFILE/config.yaml"
   fi
 }
+merge_migrated_config "${RESTORE_ZIP:-}"
 configure_profile
 # An isolated Docker network lets the gateway reach OmniRoute by service name, not its own loopback.
 docker network inspect "$RUNTIME_NETWORK" >/dev/null 2>&1 || docker network create "$RUNTIME_NETWORK" >/dev/null
