@@ -233,8 +233,13 @@ from pathlib import Path
 path = Path(sys.argv[1])
 port = sys.argv[2]
 original = path.read_text(encoding='utf-8')
-pattern = r'(?m)^([ \t]+base_url:[ \t]*)(["\']?)http://(?:127\.0\.0\.1|localhost):' + re.escape(port) + r'/v1\2([ \t]*(?:#.*)?)$'
+pattern = r'(?m)^([ \t]+base_url:[ \t]*)(["\']?)http://(?:127\.0\.0\.1|localhost):[0-9]+/v1\2([ \t]*(?:#.*)?)$'
 updated = re.sub(pattern, lambda m: m[1]+m[2]+'http://omniroute:'+port+'/v1'+m[2]+m[3], original)
+bridge = os.environ.get('BRIDGE_URL', '')
+if bridge:
+    # A profile migrated from an older host still points the dashboard (and any
+    # webhook URL) at that host's dead tunnel; pin it to this deployment's origin.
+    updated = re.sub(r'https://[A-Za-z0-9.\-]*go\.altare\.global', bridge, updated)
 if updated != original:
     fd, name = tempfile.mkstemp(prefix='.config-', dir=path.parent)
     try:

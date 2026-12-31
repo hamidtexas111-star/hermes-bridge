@@ -5,7 +5,7 @@ import {join,resolve,dirname,sep} from 'node:path';
 import {tmpdir,homedir} from 'node:os';
 import {pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
-const magic=Buffer.from('HBR1'), unit=262144, max=48*1024*1024;
+const magic=Buffer.from('HBR1'), unit=262144, max=64*1024*1024;
 export const hash=b=>createHash('sha256').update(b).digest('hex');
 export function seal(zip,key){
   const iv=randomBytes(12);

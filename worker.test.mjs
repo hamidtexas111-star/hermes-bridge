@@ -190,7 +190,7 @@ test('a sending job blocks the following job until delivery is resolved',async()
 test('queue key cannot read backups and backup key cannot claim jobs',async()=>{
   assert.equal((await vaultReq('','GET',1,'test')).status,403);
   assert.equal((await post('claim',{}, {authorization:'Bearer '+storeKey})).code,403);
-  assert.equal((await vaultReq('/'+'b'.repeat(64)+'/start','POST',50331649)).status,413);
+  assert.equal((await vaultReq('/'+'b'.repeat(64)+'/start','POST',64*1024*1024+1)).status,413);
 });
 test('authenticated encrypted multi-part upload and recovery through Worker',async()=>{
   await emptyStore();
@@ -328,7 +328,7 @@ test('R2 mirror is encrypted, independently recoverable and quota-bounded',async
     const id=await client.upload(packet,key);
     let health;
     for(let i=0;i<30;i++){health=await (await isolated.dispatchFetch('https://bridge.test/r2-health')).json();if(health.copies===1)break;await new Promise(r=>setTimeout(r,100))}
-    assert.equal(health.copies,1);assert.equal(health.bytes,packet.length);assert.equal(health.cap_bytes,7*48*1024*1024);
+    assert.equal(health.copies,1);assert.equal(health.bytes,packet.length);assert.equal(health.cap_bytes,7*64*1024*1024);
     const bucket=await isolated.getR2Bucket('VAULT'),objects=await bucket.list();
     assert.equal(objects.objects.length,1);assert.match(objects.objects[0].key,/^backups\/slot-[0-3]\.hbr$/);
     const raw=Buffer.from(await (await bucket.get(objects.objects[0].key)).arrayBuffer());assert.equal(hash(raw),id);assert.deepEqual(raw,packet);

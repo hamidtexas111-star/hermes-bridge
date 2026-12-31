@@ -3,7 +3,7 @@ const conflict = () => reply({error:'lost lease or duplicate step'},409);
 const denied = () => reply({error:'denied'},403);
 const now = () => Math.floor(Date.now()/1000);
 // Encrypted payloads only. Independent authorization from the message client.
-const chunkSize=262144, maxArchive=48*1024*1024;
+const chunkSize=262144, maxArchive=64*1024*1024; // a migrated full profile can exceed 48 MiB
 // A node that has not spoken for this long is considered gone.
 const nodeStale=150;
 function matches(req,key){
