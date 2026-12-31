@@ -399,6 +399,12 @@ start_gateway() {
       [[ -n "${BASH_REMATCH[2]}" ]] && provider_env+=(-e "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}")
     done < "$PROFILE/.env"
   fi
+  # A workflow secret can supply the same key. The process environment is applied
+  # after the file so it wins, and it survives Hermes rewriting .env on boot.
+  local provider_name
+  for provider_name in $(printenv | sed -n 's/^\(HERMES_PROVIDER_[A-Z0-9_]*_API_KEY\)=.*/\1/p'); do
+    provider_env+=(-e "$provider_name=$(printenv "$provider_name")")
+  done
   # Sign-in: Nous Portal OAuth when a Portal client id for this Webapp is provisioned,
   # username/password only as the local fallback. A non-loopback bind fails closed with
   # no provider at all, so the fallback stays unless the OAuth path is really configured.
