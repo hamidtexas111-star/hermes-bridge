@@ -399,13 +399,26 @@ start_gateway() {
       [[ -n "${BASH_REMATCH[2]}" ]] && provider_env+=(-e "${BASH_REMATCH[1]}=${BASH_REMATCH[2]}")
     done < "$PROFILE/.env"
   fi
+  # Sign-in: Nous Portal OAuth when a Portal client id for this Webapp is provisioned,
+  # username/password only as the local fallback. A non-loopback bind fails closed with
+  # no provider at all, so the fallback stays unless the OAuth path is really configured.
+  local auth_env=()
+  local oauth_id="${DASHBOARD_OAUTH_CLIENT_ID:-}"
+  local basic="${WEBAPP_BASIC_AUTH:-on}"
+  if [[ -n "$oauth_id" ]]; then
+    auth_env+=(-e HERMES_DASHBOARD_OAUTH_CLIENT_ID="$oauth_id")
+  fi
+  if [[ "$basic" == "on" || -z "$oauth_id" ]]; then
+    [[ "$basic" != "on" && -z "$oauth_id" ]] && echo "::warning::no Webapp sign-in provider configured; keeping the password fallback"
+    auth_env+=(-e HERMES_DASHBOARD_BASIC_AUTH_USERNAME="${WEBAPP_USER:-admin}")
+    auth_env+=(-e HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="${HERMES_WEBAPP_PASSWORD:?set HERMES_WEBAPP_PASSWORD}")
+    auth_env+=(-e HERMES_DASHBOARD_BASIC_AUTH_SECRET="${HERMES_WEBAPP_SECRET:?set HERMES_WEBAPP_SECRET}")
+  fi
   docker run -d --name "$NAME" --restart no --network "$RUNTIME_NETWORK" \
     ${provider_env[@]+"${provider_env[@]}"} \
+    ${auth_env[@]+"${auth_env[@]}"} \
     -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
     -e API_SERVER_HOST=0.0.0.0 \
-    -e HERMES_DASHBOARD_BASIC_AUTH_USERNAME="${WEBAPP_USER:-admin}" \
-    -e HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="${HERMES_WEBAPP_PASSWORD:?set HERMES_WEBAPP_PASSWORD}" \
-    -e HERMES_DASHBOARD_BASIC_AUTH_SECRET="${HERMES_WEBAPP_SECRET:?set HERMES_WEBAPP_SECRET}" \
     -p 127.0.0.1:9120:9120 -p 127.0.0.1:8642:8642 \
     -v "$PROFILE:/opt/data" --shm-size=1g "$IMAGE" gateway run >/dev/null
 }

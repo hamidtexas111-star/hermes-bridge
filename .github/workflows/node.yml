@@ -73,6 +73,8 @@ jobs:
           RECOVERY_KEY: ${{ secrets.RECOVERY_KEY }}
           HERMES_WEBAPP_PASSWORD: ${{ secrets.HERMES_WEBAPP_PASSWORD }}
           HERMES_WEBAPP_SECRET: ${{ secrets.HERMES_WEBAPP_SECRET }}
+          DASHBOARD_OAUTH_CLIENT_ID: ${{ vars.DASHBOARD_OAUTH_CLIENT_ID }}
+          WEBAPP_BASIC_AUTH: ${{ vars.WEBAPP_BASIC_AUTH }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           OWNER_ID: ${{ secrets.OWNER_ID }}
           OMNI_INITIAL_PASSWORD: ${{ secrets.OMNI_INITIAL_PASSWORD }}
