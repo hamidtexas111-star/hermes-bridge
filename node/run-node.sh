@@ -218,9 +218,18 @@ RESTORE_ID=$(node backup.mjs list --json | node -e '
 if [[ -n "${RESTORE_ID:-}" ]]; then
   echo "restoring $RESTORE_ID"
   node backup.mjs recover "$RESTORE_ID" "$WORK/restore.zip"
+  # A profile migrated from another live host must not bring its bots or routines
+  # online here: the same bot token can only be polled by one machine at a time.
+  # The flags are documented for exactly this move; older images ignore the check.
+  import_flags=""
+  if docker run --rm "$IMAGE" import --help 2>/dev/null | grep -q -- '--messaging-off'; then
+    import_flags="${IMPORT_FLAGS:---keep-host --messaging-off --routines-paused}"
+  else
+    echo "::warning::image does not know the import safety flags; importing the archive as-is"
+  fi
   docker run --rm --name "$NAME-restore" -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
     -v "$PROFILE:/opt/data" -v "$WORK/restore.zip:/tmp/restore.zip:ro" "$IMAGE" \
-    import --force /tmp/restore.zip
+    import --force $import_flags /tmp/restore.zip
 else
   echo "no remote archive yet: starting with an empty profile"
 fi
@@ -367,7 +376,7 @@ if [[ "$STANDBY" == 1 ]]; then
         && docker stop "$NAME" >/dev/null \
        && docker run --rm --name "$NAME-relate" -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
             -v "$PROFILE:/opt/data" -v "$WORK/restore-late.zip:/tmp/restore.zip:ro" "$IMAGE" \
-            import --force /tmp/restore.zip >/dev/null; then
+            import --force $import_flags /tmp/restore.zip >/dev/null; then
       RESTORE_ID=$LATEST_ID
       configure_profile
       docker restart "$NAME" >/dev/null 2>&1 || start_gateway
