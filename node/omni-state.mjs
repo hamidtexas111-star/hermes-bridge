@@ -38,7 +38,7 @@ async function save(data,vault,work){
     const archive=join(tmp,'router.zip');pack(data,archive);const plain=readFileSync(archive);if(plain.length+32>MAX)throw Error('router archive too large');
     const fingerprint=hash(plain),marker=join(work,'last-omni-verified');
     if(existsSync(marker)){const [previous,id]=readFileSync(marker,'utf8').trim().split(' ');if(previous===fingerprint&&(await store.list()).some(x=>x.id===id)){console.log('OmniRoute unchanged; private remote copy retained');return}}
-    const packet=seal(plain,store.key),id=hash(packet);
+    const packet=seal(plain,store.key),id=hash(packet);console.log('router checkpoint prepared',plain.length,'bytes sealed',packet.length,'bytes');
     const result=await (await store.call('/'+id,'PUT',packet)).json();if(result.id!==id||result.bytes!==packet.length)throw Error('router commit not verified');
     const confirmed=await store.get({id,bytes:packet.length});if(!confirmed.equals(plain))throw Error('router readback mismatch');
     writeFileSync(marker,fingerprint+' '+id+'\n',{mode:0o600});console.log('Independent OmniRoute R2 checkpoint verified');
@@ -67,4 +67,4 @@ async function selftest(){
   }finally{if(child.exitCode===null&&child.signalCode===null){const exited=new Promise(r=>child.once('exit',r));child.kill();await exited}rmSync(root,{recursive:true,force:true})}
 }
 async function main(){const [mode,data,vault,work]=process.argv.slice(2);if(mode==='self-test')return selftest();if(!['save','restore'].includes(mode)||!data||!vault||!work)throw Error('usage');mkdirSync(work,{recursive:true,mode:0o700});return (mode==='save'?save:restore)(resolve(data),resolve(vault),resolve(work));}
-main().catch(()=>{console.error('OmniRoute checkpoint operation stopped; existing data retained');process.exitCode=1});
+main().catch(e=>{console.error('OmniRoute checkpoint operation stopped; existing data retained: '+(e&&e.message?e.message:'unknown'));process.exitCode=1});
