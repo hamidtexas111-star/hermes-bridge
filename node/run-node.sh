@@ -171,6 +171,23 @@ PY
         echo "unchanged profile; verified remote copy retained"; return 0
       fi
     fi
+    # Hermes' import drops the OAuth credential store on every boot, so the same
+    # archive is also used to keep a copy under a name Hermes does not manage. It is
+    # re-injected into the container after the gateway is up (see below).
+    python3 - "$WORK/rolling.zip" "$PROFILE/node-auth.json" <<'PYAUTH' || true
+import json, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+try:
+    with zipfile.ZipFile(src) as z:
+        data = json.loads(z.read("auth.json"))
+except Exception:
+    raise SystemExit(0)
+if not data.get("providers") and not data.get("credential_pool"):
+    raise SystemExit(0)
+with open(dst, "w") as handle:
+    json.dump(data, handle)
+PYAUTH
+    chmod 600 "$PROFILE/node-auth.json" 2>/dev/null || true
     output=$(SOURCE_ZIP="$WORK/rolling.zip" node backup.mjs create --upload) || { echo "$output"; echo "::warning::backup upload failed"; return 1; }
     echo "$output"
     remote_id=$(printf "%s\n" "$output" | awk '/Remote backup verified/{print $4}' | tail -1)
@@ -438,6 +455,16 @@ for i in $(seq 1 60); do
   fi
   sleep 1
 done
+# The profile import intentionally drops provider credentials, so the copy kept by
+# the last snapshot is written back when the gateway is already running. Without it
+# every Nous Portal login dies at the next shift change.
+if [[ -s "$PROFILE/node-auth.json" ]]; then
+  if docker exec -i "$NAME" sh -c "cat > /opt/data/auth.json && chown $(id -u):$(id -g) /opt/data/auth.json && chmod 600 /opt/data/auth.json" < "$PROFILE/node-auth.json" 2>/dev/null; then
+    echo "provider credentials re-injected into the profile"
+  else
+    echo "::warning::could not re-inject provider credentials"
+  fi
+fi
 echo "::endgroup::"
 
 echo "::group::tunnel"
