@@ -611,7 +611,22 @@ if ! node node/omni-state.mjs restore "$OMNI_DATA" "$VAULT" "$WORK"; then
   OMNI_STATE_WRITABLE=0
   echo "::warning::independent router restore not verified; keeping existing recovered data and preventing overwrites"
 fi
+# A provider egress proxy written for a host where the router shared a namespace
+# (127.0.0.1:port) cannot be reached from a container on its own bridge network:
+# every combo target on that provider is skipped before dispatch and the caller
+# only sees 503 "all targets were skipped by pre-dispatch filters". Detach those
+# assignments in the restored checkpoint so the provider goes out directly.
+heal_router_egress() {
+  [[ "${OMNI_PROXY_HEAL:-1}" == 1 ]] || return 0
+  local healed
+  if healed=$(node node/omni-heal.mjs "$OMNI_DATA" 2>/dev/null) && [[ "$healed" == *'"changed":1'* ]]; then
+    echo "::warning::router egress repair: $healed"
+  elif [[ -n "$healed" ]]; then
+    echo "router egress: $healed"
+  fi
+}
 repair_data
+heal_router_egress
 run_omni
 if wait_omni 60; then
   echo "omniroute is answering"
@@ -619,6 +634,7 @@ else
   echo "::warning::omniroute did not answer, repairing its data directory and retrying"
   docker logs --tail 15 "$OMNI_NAME" 2>&1 || true
   repair_data
+  heal_router_egress
   run_omni
   if wait_omni 60; then
     echo "omniroute is answering after the retry"
@@ -720,6 +736,7 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
       # restart on the second miss, then back off to roughly once every five minutes
       if (( omni_misses == 2 )) || (( omni_misses % 6 == 0 )); then
         repair_data
+        heal_router_egress
         run_omni
       fi
     fi

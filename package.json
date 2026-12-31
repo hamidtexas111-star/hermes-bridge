@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test worker.test.mjs omni.test.mjs hermes.test.mjs",
+    "test": "node --test worker.test.mjs omni.test.mjs hermes.test.mjs omni-heal.test.mjs",
     "test:supervisor": "bash node/tests/supervisor.test.sh"
   },
   "devDependencies": {
