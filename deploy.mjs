@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
 const dry=process.argv.includes('--dry-run');
 const {CLOUDFLARE_ACCOUNT_ID:account,CLOUDFLARE_API_TOKEN:api,GITHUB_REPOSITORY_ID:repo,BRIDGE_KEY,NODE_KEY,BACKUP_TOKEN,GH_DISPATCH_TOKEN,OWNER_ID,BOT_TOKEN,WEBHOOK_SECRET,
-  WORKER_NAME,DB_NAME}=process.env;
+  WORKER_NAME,DB_NAME,VAULT_BUCKET_NAME,VAULT_BUDGET_BYTES}=process.env;
 const config=JSON.parse(readFileSync('wrangler.json','utf8'));
 const run=(...args)=>execFileSync(process.execPath,['node_modules/wrangler/bin/wrangler.js',...args],{stdio:'inherit'});
 async function cloud(path,body){
@@ -29,6 +29,17 @@ if(!dry){
   const db=matches[0]||await cloud('/d1/database',{name});
   if(!db.uuid||db.name!==name)throw Error('Missing matching D1 identity');
   config.d1_databases=[{binding:'DB',database_name:name,database_id:db.uuid}];
+  // The private archive mirror lives in R2. It is part of every deployment so a
+  // redeploy can never silently drop the binding and orphan the stored checkpoints.
+  const bucket=VAULT_BUCKET_NAME||'hermes-bridge-vault';
+  const created=await fetch('https://api.cloudflare.com/client/v4/accounts/'+account+'/r2/buckets',{
+    headers:{authorization:'Bearer '+api,'content-type':'application/json'},
+    method:'POST',body:JSON.stringify({name:bucket}),redirect:'error',signal:AbortSignal.timeout(20000)});
+  const result=await created.json().catch(()=>({}));
+  const exists=(result.errors||[]).some(e=>e.code===10004);
+  if(!created.ok&&!exists)throw Error('R2 bucket unavailable, HTTP '+created.status);
+  config.r2_buckets=[{binding:'VAULT',bucket_name:bucket}];
+  config.vars={...(config.vars||{}),VAULT_BUDGET_BYTES:String(Number(VAULT_BUDGET_BYTES)||8*1024*1024*1024)};
 }
 const dir=mkdtempSync(join(tmpdir(),'bridge-'));
 const secrets=join(dir,'bindings.json');

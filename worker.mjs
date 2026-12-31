@@ -262,6 +262,15 @@ async function watchdog(env){
 // R2 is an independent encrypted mirror, never the only copy. Four fixed object keys
 // cap application-owned storage at 192 MiB (4 x 48 MiB). Counters fail closed below free quotas.
 const vaultSlots=4, vaultWriteLimit=50000, vaultReadLimit=100000;
+// The free R2 plan allows 10 GiB; the owner asked for an 8 GiB ceiling so the account
+// can never get near the limit. Everything durable fails closed above it.
+const vaultBudgetBytes=8*1024*1024*1024;
+const budgetOf=env=>{const n=Number(env.VAULT_BUDGET_BYTES);return Number.isSafeInteger(n)&&n>0?Math.min(n,vaultBudgetBytes):vaultBudgetBytes};
+async function vaultBytes(env){
+  const mirror=await mirrorRows(env),omni=await omniRows(env);
+  const bytes=mirror.reduce((n,x)=>n+x.bytes,0),omniBytes=omni.reduce((n,x)=>n+x.bytes,0);
+  return {mirror,omni,bytes,omniBytes,total:bytes+omniBytes};
+}
 const vaultKey=slot=>'backups/slot-'+slot+'.hbr';
 async function reserveVault(env,kind){
   const limit=kind==='write'?vaultWriteLimit:vaultReadLimit;
@@ -280,6 +289,8 @@ async function mirrorBackup(env,id){
   if(!row||!Number.isSafeInteger(row.seq))return;
   const item={id:row.id,bytes:row.bytes,created:row.created,slot:row.seq%vaultSlots};
   if(!validMirror(item)||(await mirrorRows(env)).some(x=>x.id===id))return;
+  const usage=await vaultBytes(env);
+  if(usage.total+item.bytes>budgetOf(env))return;
   if(!await reserveVault(env,'write'))return;
   const packet=new Uint8Array(item.bytes);
   for(let offset=0;offset<item.bytes;offset+=chunkSize){
@@ -348,6 +359,8 @@ async function omniArchive(req,env,path){
   const present=await env.DB.prepare('SELECT label FROM nodes WHERE id=1').first();
   if(present?.label!==label)return conflict();
   if(!await reserveVault(env,'write'))return reply({error:'vault write budget reached'},429);
+  const usage=await vaultBytes(env);
+  if(usage.total+bytes>budgetOf(env))return reply({error:'vault size budget reached'},413);
   const item={id,bytes,created:Math.max(now(),(rows[0]?.created||0)+1),slot:((rows[0]?.slot??-1)+1)%omniSlots};
   const object=await env.VAULT.put(omniKey(item.slot),packet,{customMetadata:{id,bytes:String(bytes),created:String(item.created)}});
   if(!object||object.size!==bytes)return reply({error:'vault write not verified'},503);
@@ -356,10 +369,14 @@ async function omniArchive(req,env,path){
 }
 
 async function vaultHealth(env){
-  const rows=await mirrorRows(env);
-  const omni=await omniRows(env);
-  const bytes=rows.reduce((n,x)=>n+x.bytes,0),omniBytes=omni.reduce((n,x)=>n+x.bytes,0);
-  return reply({enabled:!!env.VAULT,copies:rows.length,bytes,last:Math.max(0,...rows.map(x=>x.created)),omni_copies:omni.length,omni_bytes:omniBytes,total_bytes:bytes+omniBytes,cap_bytes:(vaultSlots+omniSlots)*maxArchive,monthly_write_cap:vaultWriteLimit,monthly_read_cap:vaultReadLimit});
+  const {mirror,omni,bytes,omniBytes,total}=await vaultBytes(env);
+  const budget=budgetOf(env);
+  return reply({enabled:!!env.VAULT,bucket:'hermes-bridge-vault',
+    copies:mirror.length,bytes,last:Math.max(0,...mirror.map(x=>x.created)),
+    omni_copies:omni.length,omni_bytes:omniBytes,total_bytes:total,
+    budget_bytes:budget,free_bytes:Math.max(0,budget-total),
+    slot_cap_bytes:(vaultSlots+omniSlots)*maxArchive,cap_bytes:(vaultSlots+omniSlots)*maxArchive,
+    monthly_write_cap:vaultWriteLimit,monthly_read_cap:vaultReadLimit});
 }
 async function archiveWithVault(req,env,path,ctx){
   const part=path.match(/^\/backups\/([0-9a-f]{64})\/(0|[1-9][0-9]{0,2})$/);
@@ -391,6 +408,14 @@ async function handle(req,env,ctx){
   const path = new URL(req.url).pathname;
   const sql=(s,...args)=>env.DB.prepare(s).bind(...args);
   if(path==='/r2-health'&&req.method==='GET')return vaultHealth(env);
+  if(path==='/r2-sync'&&req.method==='POST'){
+    // Owner-triggered catch-up: mirror the newest durable archive into R2 right away
+    // instead of waiting for the next cron tick.
+    if(!archiveAuthorized(req,env))return denied();
+    if(!env.VAULT)return reply({error:'private vault not bound'},503);
+    await mirrorLatest(env).catch(()=>console.warn('R2 sync failed'));
+    return vaultHealth(env);
+  }
   if(path==='/omni-backups'||path.startsWith('/omni-backups/'))return omniArchive(req,env,path);
   if(path==='/backups'||path.startsWith('/backups/'))return archiveWithVault(req,env,path,ctx);
   if(path==='/health' && req.method==='GET'){
@@ -518,5 +543,10 @@ async function cleanup(env){
 }
 export default {
   async fetch(req,env,ctx){try{return await handle(req,env,ctx)}catch{return reply({error:'unavailable'},503)}},
-  async scheduled(_event,env){await cleanup(env);/* Dispatch paused after GitHub owner restriction. */await mirrorLatest(env).catch(()=>console.warn('R2 mirror retry failed'))}
+  async scheduled(_event,env){
+    await cleanup(env);
+    await mirrorLatest(env).catch(()=>console.warn('R2 mirror retry failed'));
+    if(env.DISPATCH_ENABLED==='false')return;
+    try{await watchdog(env)}catch(e){console.warn('watchdog failed')}
+  }
 };
