@@ -482,3 +482,16 @@ test('profile metadata detects changed files and refuses symlinks',()=>{
   const d=fs.mkdtempSync('/tmp/hermes-v5-fingerprint-');
   try{fs.writeFileSync(d+'/state.db','a');const before=fingerprint(d);assert.equal(fingerprint(d),before);fs.writeFileSync(d+'/state.db','bb');assert.notEqual(fingerprint(d),before);fs.symlinkSync('/etc/passwd',d+'/link');assert.throws(()=>fingerprint(d));}finally{fs.rmSync(d,{recursive:true,force:true})}
 });
+
+import {guardedRelease,singleActive} from './release-guard.mjs';
+test('release guard rolls back its unhealthy deployment but never another operator’s version',async()=>{
+  const old='12345678-1234-1234-1234-123456789abc',next='22345678-1234-1234-1234-123456789abc',other='32345678-1234-1234-1234-123456789abc';
+  assert.equal(singleActive({deployments:[{versions:[{version_id:old,percentage:100}]}]}),old);
+  assert.throws(()=>singleActive({deployments:[{versions:[{version_id:old,percentage:50},{version_id:next,percentage:50}]}]}));
+  let active=old,rollbacks=0;
+  const scenario={active:async()=>active,probe:async current=>!current,deploy:async()=>{active=next;return next},rollback:async v=>{rollbacks++;active=v},sleep:async()=>{}};
+  await assert.rejects(guardedRelease(scenario),/previous healthy version restored/);assert.equal(active,old);assert.equal(rollbacks,1);
+  await assert.rejects(guardedRelease({...scenario,probe:async()=>false}),/previous deployment is not verified/);assert.equal(active,old);
+  await assert.rejects(guardedRelease({...scenario,deploy:async()=>{active=other;return next}}),/changed independently/);assert.equal(active,other);assert.equal(rollbacks,1);
+  active=old;assert.deepEqual(await guardedRelease({...scenario,probe:async()=>true}),{version:next,rolledBack:false});
+});
