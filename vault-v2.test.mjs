@@ -1,0 +1,32 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {Miniflare} from 'miniflare';
+import {randomBytes} from 'node:crypto';
+import {v2client} from './vault-client.mjs';
+test('R2-primary incremental recovery, staged writes, independent namespaces and D1 loss',async()=>{
+ const token='x'.repeat(40),key=randomBytes(32);
+ const mf=new Miniflare({modules:true,scriptPath:'worker.mjs',compatibilityDate:'2026-06-01',d1Databases:['DB'],r2Buckets:['VAULT'],bindings:{BACKUP_TOKEN:token,BRIDGE_KEY:'k'.repeat(40),NODE_KEY:'n'.repeat(40)}});
+ try{
+ const db=await mf.getD1Database('DB');for(const sql of fs.readFileSync('schema.sql','utf8').split(';'))if(sql.trim())await db.prepare(sql).run();
+ const call=(url,options)=>mf.dispatchFetch(url,options),client=v2client('https://bridge.test',token,key,'hermes',call);
+ assert.equal(await client.supported(),true);
+ const original=randomBytes(12*1024*1024),saved=await client.save(original);
+ assert.ok(saved.uploaded>1);
+ const first=(await client.list())[0];assert.deepEqual(await client.recover(first),original);
+ const changed=Buffer.from(original);changed[100]=changed[100]^0x55;
+ const saved2=await client.save(changed);assert.ok(saved2.uploaded>0);assert.ok(saved2.reused>0);
+ assert.deepEqual(await client.recover((await client.list())[0]),changed);
+ const omni=v2client('https://bridge.test',token,key,'omni',call);
+ const data=Buffer.from('isolated router data');await omni.save(data);
+ assert.deepEqual(await omni.recover((await omni.list())[0]),data);
+ const projects=v2client('https://bridge.test',token,key,'projects',call);await projects.save(Buffer.from('project file'));
+ assert.equal((await projects.list()).length,1);
+ assert.equal((await client.list()).length,2);
+ // Simulate loss of D1 metadata, and confirm R2 is enough for all committed reads.
+ await db.prepare('DROP TABLE control').run();await db.prepare('DROP TABLE nodes').run();
+ assert.deepEqual(await client.recover((await client.list())[0]),changed);
+ assert.deepEqual(await omni.recover((await omni.list())[0]),data);
+ const unauthorized=await mf.dispatchFetch('https://bridge.test/vault-v2/hermes');assert.equal(unauthorized.status,403);
+ }finally{await mf.dispose();}
+});
