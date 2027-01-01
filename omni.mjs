@@ -8,7 +8,7 @@
 // The inference plane (/v1) is deliberately not proxied: OmniRoute ships with
 // REQUIRE_API_KEY=false, and the agent reaches /v1 over loopback anyway. Only the
 // password-protected dashboard is exposed to the internet.
-const reply = (x, status = 200) => Response.json(x, { status, headers: { 'Cache-Control': 'no-store' } });
+const reply = (x, status = 200) => Response.json(x, { status, headers: { 'Cache-Control': 'no-store', ...([429,502,503,504].includes(status)?{'Retry-After':'5'}:{}) } });
 const now = () => Math.floor(Date.now() / 1000);
 const nodeStale = 150;
 
@@ -66,12 +66,13 @@ async function proxy(req, env) {
   try {
     upstream = await fetch(target.toString(), init);
   } catch {
-    return reply({ error: 'omniroute unreachable' }, 502);
+    return reply({ error: 'omniroute unreachable' }, 503);
   }
-  // A quick tunnel answers 502 when its origin is gone and 530 when the tunnel
-  // itself has expired. Both mean "not this panel", so stop advertising it.
-  if (upstream.status >= 502 && upstream.status <= 530) {
-    await env.DB.prepare('UPDATE nodes SET omni_url=NULL WHERE id=1').run();
+  // Transient upstream failures must not mutate the shared registration.
+  // An outdated request could otherwise erase the current owner's new route.
+  // Preserve original application errors (including its 503 diagnostics).
+  if (upstream.status === 502 || upstream.status === 504 ||
+      (upstream.status >= 520 && upstream.status <= 530)) {
     return reply({ error: 'omniroute offline' }, 503);
   }
   if (isLogin && (upstream.status === 401 || upstream.status === 403)) await noteFail(env, ip);

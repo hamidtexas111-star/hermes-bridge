@@ -2,7 +2,7 @@ import test,{before,after,beforeEach} from 'node:test';
 import assert from 'node:assert/strict';
 import {Miniflare} from 'miniflare';
 import fs from 'node:fs';
-let mf,db,attempts,fail;
+let mf,db,attempts,fail,flaky=0;
 const sent=[];
 const KEY='k'.repeat(40);
 before(async()=>{
@@ -15,6 +15,7 @@ before(async()=>{
           if(u.pathname.startsWith('//'))return new Response('double slash',{status:400});
           return new Response('proxied '+u.pathname+u.search,{headers:{'content-type':'text/plain'}});
         }
+        if(u.hostname==='flaky-tunnel.trycloudflare.com')return ++flaky===1?new Response('temporary',{status:530}):new Response('back');
         if(u.hostname==='dead-tunnel.trycloudflare.com')return new Response('origin down',{status:530});
         return new Response('not found',{status:404});
       }
@@ -150,9 +151,14 @@ test('a shift can announce that it is leaving, and a dead tunnel answers 503 at 
   const dead=await mf.dispatchFetch('https://bridge.test/x');
   assert.equal(dead.status,503);
   assert.equal((await dead.json()).error,'node offline');
-  // a live node puts itself back on the next heartbeat
-  await mf.dispatchFetch('https://bridge.test/node/heartbeat',{method:'POST',headers:nodeHeaders,
-    body:JSON.stringify({url:'https://demo-words.trycloudflare.com',label:'99'})});
+  assert.equal(dead.headers.get('retry-after'),'5');
+  assert.equal((await db.prepare('SELECT url FROM nodes WHERE id=1').first()).url,'https://dead-tunnel.trycloudflare.com');
+  // A different owner cannot seize the node just because of one failed request.
+  assert.equal((await mf.dispatchFetch('https://bridge.test/node/heartbeat',{method:'POST',headers:nodeHeaders,
+    body:JSON.stringify({url:'https://demo-words.trycloudflare.com',label:'99'})})).status,409);
+  // The registered owner can update its address after a legitimate recovery.
+  assert.equal((await mf.dispatchFetch('https://bridge.test/node/heartbeat',{method:'POST',headers:nodeHeaders,
+    body:JSON.stringify({url:'https://demo-words.trycloudflare.com',label:''})})).status,200);
   assert.equal((await mf.dispatchFetch('https://bridge.test/api/status')).status,200);
   await db.prepare('DELETE FROM nodes').run();
 });
@@ -403,4 +409,14 @@ test('owner Telegram step command creates a durable task, while other clients ca
   assert.ok(r.ok);assert.equal(await claim(),null);
   const job=(await post('claim',{protocol:2})).job;assert.equal(job.id,17);
   assert.ok(job.prompt.includes('"replaySafe":true'));
+});
+
+test('a transient route failure preserves the owner and recovers without registration or replay',async()=>{
+  flaky=0;
+  await register('https://flaky-tunnel.trycloudflare.com');
+  const first=await mf.dispatchFetch('https://bridge.test/api/chat',{method:'POST',body:'one'});
+  assert.equal(first.status,503);assert.equal(flaky,1);
+  assert.equal((await db.prepare('SELECT url FROM nodes WHERE id=1').first()).url,'https://flaky-tunnel.trycloudflare.com');
+  const second=await mf.dispatchFetch('https://bridge.test/api/status');
+  assert.equal(second.status,200);assert.equal(await second.text(),'back');
 });

@@ -72,10 +72,10 @@ if [[ "$url" == *"127.0.0.1:9120"* ]]; then
   [[ -n "$wfmt" ]] && printf "200"
   exit 0
 fi
-if [[ "$url" == *"127.0.0.1:20128"* ]]; then
+if [[ "$url" == *"127.0.0.1:20128"* || "$url" == *"127.0.0.1:20129"* ]]; then
   [[ -f "$S/omni.down" ]] && exit 7
   [[ -n "$wfmt" ]] && printf "200"
-  printf '{"status":"healthy"}'
+  [[ "$out" != /dev/null ]] && printf '{"status":"healthy"}'
   exit 0
 fi
 if [[ "$url" == *"trycloudflare.com"* ]]; then
@@ -113,6 +113,9 @@ SH
 
 cat > "$STUB/timeout" <<'SH'
 #!/usr/bin/env bash
+# Exercise bounded Docker recovery against the fake Docker implementation.
+# The job-worker still stays stubbed: no real inference or remote calls.
+if [[ "${2:-}" == docker ]]; then shift; exec "$@"; fi
 exit 0
 SH
 
@@ -169,7 +172,7 @@ rm -f "$STATE/gateway.down"
 touch "$STATE/omni.down"
 wait_for "a dead router stops being advertised" \
   '[ "$(grep -c "\"kind\":\"heartbeat\"" "$STATE/bridge.log")" -gt 0 ] && grep -q "\"omni\":null" "$STATE/bridge.log"'
-check "the router container is restarted" 'grep -q "rm -f omniroute" "$STATE/docker.log"'
+wait_for "the router container is restarted" 'grep -q "restart omniroute" "$STATE/docker.log"'
 rm -f "$STATE/omni.down"
 
 # 4) another shift takes the front door ---------------------------------------
@@ -207,10 +210,15 @@ check "the standby says it is waiting" 'grep -q "waiting for the serving shift" 
 touch "$STATE/free"
 wait_for "the standby takes over once the address is free" \
   '[ "$(grep -c "\"kind\":\"register\"" "$STATE/bridge.log")" -gt '"$before"' ]'
-kill "$STANDBY_PID" 2>/dev/null; wait "$STANDBY_PID" 2>/dev/null
+# Wait for the same fake standby to finish its second (panel) registration.
+# Killing the asynchronous shell function was racy: its child could log a
+# registration during the next scenario and falsely blame the duplicate.
+wait_for "the standby finishes its panel setup" 'grep -q "OmniRoute panel tunnel ready" "$STATE/standby.log"'
+rm -f "$STATE/free"
+wait_for "the standby stands down when the simulated owner returns" 'grep -q "owns the front door" "$STATE/standby.log"'
+kill "$STANDBY_PID" 2>/dev/null || true; wait "$STANDBY_PID" 2>/dev/null || true
 
 # 6) a recovery dispatch must not fight a healthy shift ---------------------------
-rm -f "$STATE/free"
 before=$(grep -c '"kind":"register"' "$STATE/bridge.log")
 run_shift GITHUB_RUN_ID=444
 check "a duplicate shift stands down instead" 'grep -q "is already serving" "$STATE/standby.log"'
