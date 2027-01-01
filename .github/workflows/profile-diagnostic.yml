@@ -120,57 +120,8 @@ jobs:
           code=pathlib.Path("node/run-node.sh").read_text().split("<<'PYNAMED'\n",1)[1].split("\nPYNAMED",1)[0]
           subprocess.run([sys.executable,"-c",code,sys.argv[1],"20128","https://hermes-bridge-1518610599.designhamid53.workers.dev"],check=True)
           PY
-          # Isolated restore only: audit stale credential references.
-          python3 -I - "$temp/state/profile" <<'PY'
-          import pathlib, sqlite3, json, sys, collections
-          root=pathlib.Path(sys.argv[1])
-          homes=[root]+sorted(x for x in (root/'profiles').glob('*') if x.is_dir() and not x.is_symlink())
-          for i,home in enumerate(homes):
-              name='default' if home==root else home.name
-              expected='/opt/data' if home==root else '/opt/data/profiles/'+name
-              path=home/'state.db'
-              stats=collections.Counter()
-              if not path.is_file() or path.is_symlink():continue
-              with sqlite3.connect(path) as db:
-                  try: rows=db.execute("select key,value from state_meta where key like 'gateway.local_policy.v1:%'").fetchall()
-                  except sqlite3.Error:continue
-                  for key,value in rows:
-                      stats['receipts']+=1
-                      try:
-                          receipt=json.loads(value)
-                          policy=receipt['policy']
-                          ref=policy.get('config_secret_ref')
-                          if not isinstance(ref,str) or not ref.startswith('profile-config-v1:'):
-                              stats['no_config_ref']+=1;continue
-                          old=json.loads(ref.split(':',1)[1])
-                          if not isinstance(old,dict):stats['unknown_schema']+=1;continue
-                          oldhome=old.get('home'); oldprofile=old.get('profile')
-                          if oldhome==expected and oldprofile==expected:
-                              stats['correct_scope']+=1;continue
-                          # Only pre-migration home roots with a verified same-profile suffix.
-                          # No profile identity, ownership, authorization, fingerprint,
-                          # endpoint or secret values are changed.
-                          if not isinstance(oldhome,str) or oldprofile!=oldhome:
-                              stats['unknown_scope']+=1;continue
-                          oldpath=pathlib.PurePosixPath(oldhome)
-                          if not oldpath.is_absolute() or '..' in oldpath.parts:
-                              stats['unknown_scope']+=1;continue
-                          compatible=(name=='default' and oldpath.name=='.hermes') or (name!='default' and oldpath.parts[-3:]==('.hermes','profiles',name))
-                          if not compatible:
-                              stats['different_scope']+=1;continue
-                          sid=key.split(':',1)[1]
-                          owner=db.execute('select profile_name from sessions where id=?',(sid,)).fetchone()
-                          if owner!=(name,) or receipt.get('session_id')!=sid:
-                              stats['ownership_not_verified']+=1;continue
-                          stats['same_profile_old_home']+=1
-                          old['home']=expected;old['profile']=expected
-                          policy['config_secret_ref']='profile-config-v1:'+json.dumps(old,sort_keys=True,separators=(',',':'))
-                          db.execute('update state_meta set value=? where key=? and value=?',(json.dumps(receipt,separators=(',',':')),key,value))
-                          stats['isolated_rebound']+=1
-                      except (KeyError,ValueError,TypeError,sqlite3.Error):
-                          stats['unhandled_schema']+=1
-              print('Credential scope audit',i,json.dumps(dict(stats),sort_keys=True))
-          PY
+          # Use the exact deployed repair on the isolated copy.
+          python3 node/repair-session-scope.py "$temp/state/profile"
           # Match the serving runtime's root env selection without exposing secrets.
           provider_env=()
           if [[ -f "$temp/state/profile/.env" ]]; then
@@ -235,6 +186,26 @@ jobs:
               except Exception: cfg={}
               model=cfg.get('model',{}) if isinstance(cfg,dict) else {}
               url=model.get('base_url','') if isinstance(model,dict) else ''
+              configured_provider=model.get('provider','') if isinstance(model,dict) else ''
+              known_providers={'auto','custom','omni','omniroute','openai','openai-codex','azure','azure-foundry','anthropic','openrouter','nous','nous-portal','google','gemini','deepseek','groq','xai','mistral','ollama','opencode','opencode-go','zai','kimi','minimax','qwen','openai-compatible'}
+              provider_kind=configured_provider if configured_provider in known_providers else 'named-other'
+              providers=cfg.get('providers',{}) if isinstance(cfg,dict) else {}
+              cp=cfg.get('custom_providers',[]) if isinstance(cfg,dict) else []
+              custom_entry=providers.get(configured_provider,{}) if isinstance(providers,dict) else {}
+              entry_fields=('name','base_url','api_mode','api_key','key_env','models','default_model','provider','type')
+              if isinstance(custom_entry,dict):
+                  safe_fields=[k for k in entry_fields if k in custom_entry]
+              else:safe_fields=[]
+              cp_names=[x.get('name') or x.get('id') for x in cp if isinstance(x,dict)] if isinstance(cp,list) else list(cp) if isinstance(cp,dict) else []
+              def pointer_available(home,m):
+                  if not isinstance(m,dict):return False
+                  k=m.get('key_env')
+                  if not isinstance(k,str) or not re.fullmatch(r'[A-Z][A-Z0-9_]*',k):return False
+                  if os.environ.get(k): return True
+                  try:return any(line.startswith(k+'=') and bool(line.split('=',1)[1]) for line in (home/'.env').read_text().splitlines())
+                  except OSError:return False
+              print(label,'provider descriptor',provider_kind,'registered',configured_provider in providers if isinstance(providers,dict) else False,'legacy provider entry',configured_provider in cp_names,'provider count',len(providers) if isinstance(providers,dict) else 0,'custom count',len(cp_names),'entry fields',safe_fields,'model key ref',pointer_available(home,model),'provider key ref',pointer_available(home,custom_entry),'inline key present',bool(model.get('api_key')) if isinstance(model,dict) else False)
+
               try: host=p.urlsplit(str(url)).hostname
               except Exception:host=None
               transport='loopback' if host in ('127.0.0.1','localhost','::1') else 'internal-router' if host=='omniroute' else 'other' if host else 'unset'
@@ -307,7 +278,7 @@ jobs:
                   print(label,'isolated profile model assignment',code,elapsed,'seconds')
                   if code>=400:
                       text=str(res.get('detail','')).lower() if isinstance(res,dict) else ''
-                      print(label,'model assignment reason',[tag for tag in ('unknown provider','unsupported provider','provider','model','not found','not available','invalid','permission','credential','scope','catalog','required','validation','unavailable') if tag in text])
+                      print(label,'model assignment reason',[tag for tag in ('unknown provider','unsupported provider','provider','model','not found','not available','invalid','permission','credential','scope','catalog','required','validation','unavailable','not configured','not supported','unsupported','not authenticated','no credentials','not recognized','does not support','not a valid','missing','mismatch','invalid provider','cannot','requires','managed','registered','catalog','custom','switch','select','not allowed','not enabled','no model','unknown','invalid','allowed') if tag in text])
                       # Report only schema field names, never model IDs, raw errors, session IDs or data.
                       detail=res.get('detail') if isinstance(res,dict) else None
                       if isinstance(detail,list):
@@ -334,6 +305,8 @@ jobs:
                           def summarize(method,res):
                               er=res.get('error',{}) if isinstance(res,dict) else {}
                               msg=str(er.get('message','')).lower() if isinstance(er,dict) else ''
+                              if re.fullmatch(r'(?:model|provider|launch|session|runtime|config|credential|storage|authority|unknown|invalid|unsupported|permission|stale|not|internal|use|api)[a-z_]{2,56}',msg):
+                                  print(label,method,'reason code',msg)
                               reason=(msg+' '+str(er.get('data',{})).lower()) if isinstance(er,dict) else msg
                               known=[v for v in ('use_session_mutation_model','invalid_params','permission_denied','session_not_found','revision_conflict','stale_generation','session_busy','unknown method','unauthorized','forbidden','profile_not_found','model_unavailable','runtime_offline','runtime_coordination_required','launch_credentials_unavailable','model_resolution_failed','unknown provider','unknown_provider','provider_not_found','session_owner','not_found','session_not_attached','not attached','not loaded','no session','session_handle','profile','credential','authority','provider','model','generation','revision','unsupported','error','unavailable','failed','another home','another profile','fingerprint','scope','api_key','key_env','config_secret_ref','config_json','credentials belong','credential_ref','missing','changed','rotated','endpoint','frozen','mcp_servers','voice.record_key') if v in reason]
                               print(label,method,'result' if 'result' in res else 'error',er.get('code') if isinstance(er,dict) else None,','.join(known) or 'unclassified')
