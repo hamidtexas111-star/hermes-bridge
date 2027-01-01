@@ -9,6 +9,8 @@ before(async()=>{
     outboundService:async req=>{
       const u=new URL(req.url);seen.push({host:u.host,path:u.pathname,search:u.search,
         headers:Object.fromEntries(req.headers),method:req.method});
+      if(u.hostname==='flaky-panel.trycloudflare.com'&&seen.length===1)return new Response('temporary',{status:530});
+      if(u.pathname==='/api/app-unavailable')return Response.json({error:'provider temporarily unavailable'},{status:503});
       if(u.hostname==='dead-panel.trycloudflare.com')return new Response('gone',{status:530});
       if(u.hostname==='origin-gone.trycloudflare.com')return new Response('bad gateway',{status:502});
       if(u.pathname==='/api/auth/login')return Response.json({success:false},{status:401});
@@ -49,13 +51,13 @@ test('the inference plane is never exposed',async()=>{
   }
   assert.equal(seen.length,0);
 });
-test('a stale or dead panel becomes an immediate 503 and is forgotten',async()=>{
+test('a stale or dead panel returns 503 and keeps the registration',async()=>{
   await put('https://panel-words.trycloudflare.com',400);
   assert.equal((await get('/login')).status,503);
   await put('https://dead-panel.trycloudflare.com');
   const r=await get('/login');
   assert.equal(r.status,503);assert.equal((await r.json()).error,'omniroute offline');
-  assert.equal((await db.prepare('SELECT omni_url FROM nodes WHERE id=1').first()).omni_url,null);
+  assert.equal((await db.prepare('SELECT omni_url FROM nodes WHERE id=1').first()).omni_url,'https://dead-panel.trycloudflare.com');
 });
 test('post bodies and methods reach the panel unchanged',async()=>{
   await put('https://panel-words.trycloudflare.com');
@@ -76,7 +78,7 @@ test('a tunnel without an origin is reported as offline, not as a cloudflare pag
   const r=await get('/login');
   assert.equal(r.status,503);
   assert.equal((await r.json()).error,'omniroute offline');
-  assert.equal((await db.prepare('SELECT omni_url FROM nodes WHERE id=1').first()).omni_url,null);
+  assert.equal((await db.prepare('SELECT omni_url FROM nodes WHERE id=1').first()).omni_url,'https://origin-gone.trycloudflare.com');
 });
 test('guessing the panel password is throttled per address',async()=>{
   await put('https://panel-words.trycloudflare.com');
@@ -95,4 +97,15 @@ test('state tells the owner whether the panel is reachable',async()=>{
   assert.deepEqual(await (await get('/state')).json(),{ok:true,online:false,age:null});
   await put('https://panel-words.trycloudflare.com',30);
   assert.deepEqual(await (await get('/state')).json(),{ok:true,online:true,age:30});
+});
+
+test('a temporary panel transport failure preserves its route and never replays a POST',async()=>{
+  await put('https://flaky-panel.trycloudflare.com');
+  const first=await get('/api/combos',{method:'POST',body:'{}'});
+  assert.equal(first.status,503);assert.equal(first.headers.get('retry-after'),'5');
+  assert.equal(seen.length,1);
+  assert.equal((await db.prepare('SELECT omni_url FROM nodes WHERE id=1').first()).omni_url,'https://flaky-panel.trycloudflare.com');
+  assert.equal((await get('/login')).status,200);
+  const provider=await get('/api/app-unavailable');assert.equal(provider.status,503);
+  assert.equal((await provider.json()).error,'provider temporarily unavailable');
 });

@@ -172,12 +172,12 @@ async function frontDoor(req,env){
   try{
     upstream=await fetch(target.toString(),init);
   }catch{
-    return reply({error:'node unreachable'},502);
+    return reply({error:'node unreachable'},503);
   }
-  // 520-530 means Cloudflare could not reach the tunnel any more: this shift is over.
-  // Answer with a clean retryable error instead of the opaque edge page.
+  // A single failed transport request does not prove the registered owner died.
+  // Preserve its registration and both services' routes until lease expiry or
+  // an authenticated owner update. Never automatically replay a request.
   if(upstream.status>=520&&upstream.status<=530){
-    await env.DB.prepare('DELETE FROM nodes WHERE id=1 AND url=? AND label=?').bind(node.url,node.label).run();
     return reply({error:'node offline'},503);
   }
   // 502/504 usually means the container is being restarted by its own supervisor, so
@@ -656,7 +656,7 @@ async function handle(req,env,ctx){
     const vault=await (await vaultHealth(env)).json();
     const authorized=matches(req,env.BRIDGE_KEY);
     const {results}=authorized?await sql('SELECT state,COUNT(*) AS count FROM jobs GROUP BY state').all():{results:[]};
-    return reply({continuity_version:3,hermes:state?{fresh:now()-state.heartbeat<nodeStale,age:now()-state.heartbeat}:null,
+    return reply({continuity_version:3,routing_revision:4,health_scope:"registration (not a live origin probe)",hermes:state?{fresh:now()-state.heartbeat<nodeStale,age:now()-state.heartbeat}:null,
       omni_configured:!!state?.omni_url,storage:vault,
       ...(authorized?{queue:Object.fromEntries(results.map(x=>[x.state,x.count]))}:{})});
   }
