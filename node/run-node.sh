@@ -459,8 +459,66 @@ YAML
 chmod 600 "$PROFILE/config.yaml"
   fi
 }
+# Named profiles share this gateway. Their restored public URLs and generated
+# OmniRoute loopback endpoints must be migrated too, without changing selected
+# models, provider identities, secrets, or any independent external endpoints.
+configure_named_profiles() {
+  python3 - "$PROFILE" "$OMNI_PORT" "$BRIDGE_URL" <<'PYNAMED'
+import os, re, sys, tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+root, port, bridge = Path(sys.argv[1]), sys.argv[2], sys.argv[3].rstrip('/')
+profiles = root / 'profiles'
+if not profiles.is_dir() or profiles.is_symlink():
+    raise SystemExit(0)
+count = 0
+for child in sorted(profiles.iterdir()):
+    if not child.is_dir() or child.is_symlink():
+        continue
+    path = child / 'config.yaml'
+    if not path.is_file() or path.is_symlink():
+        continue
+    original = path.read_text(encoding='utf-8')
+    section = None
+    lines = []
+    for line in original.splitlines(keepends=True):
+        top = re.match(r'^([A-Za-z_][A-Za-z0-9_]*):', line)
+        if top:
+            section = top[1]
+        m = re.match(r"""^([ 	]+)(public_url|base_url)(:[ 	]*)(["']?)(https?://[^"'\s#]+)\4([ 	]*(?:#.*)?)(\r?\n?)$""", line)
+        if m:
+            try:
+                addr = urlsplit(m[5])
+                host = (addr.hostname or '').lower()
+                replacement = None
+                if section == 'webapp' and m[2] == 'public_url' and (host.endswith('.go.altare.global') or host == 'go.altare.global' or host.endswith('.trycloudflare.com')):
+                    replacement = bridge
+                elif section == 'model' and m[2] == 'base_url' and addr.scheme == 'http' and host in ('localhost', '127.0.0.1', '::1') and str(addr.port) in ('20128', port) and addr.path.rstrip('/') == '/v1' and not addr.query and not addr.fragment and not addr.username:
+                    replacement = 'http://omniroute:' + port + '/v1'
+                if replacement:
+                    line = m[1]+m[2]+m[3]+m[4]+replacement+m[4]+m[6]+m[7]
+            except ValueError:
+                pass
+        lines.append(line)
+    updated = ''.join(lines)
+    if updated != original:
+        fd, name = tempfile.mkstemp(prefix='.config-', dir=child)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+                f.write(updated)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(name, path)
+            count += 1
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+print('Named profile address migration:', count, 'updated')
+PYNAMED
+}
 merge_migrated_config "${RESTORE_ZIP:-}"
 configure_profile
+configure_named_profiles
 # An isolated Docker network lets the gateway reach OmniRoute by service name, not its own loopback.
 docker network inspect "$RUNTIME_NETWORK" >/dev/null 2>&1 || docker network create "$RUNTIME_NETWORK" >/dev/null
 echo "::endgroup::"
