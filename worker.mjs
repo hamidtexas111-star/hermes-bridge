@@ -280,8 +280,13 @@ async function reserveVault(env,kind){
 function validMirror(x){return x&&/^[a-f0-9]{64}$/.test(x.id)&&Number.isSafeInteger(x.bytes)&&x.bytes>0&&x.bytes<=maxArchive&&Number.isInteger(x.slot)&&x.slot>=0&&x.slot<vaultSlots&&Number.isInteger(x.created);}
 async function mirrorRows(env){
   if(!env.VAULT)return [];
-  const result=await env.DB.prepare("SELECT v FROM control WHERE k IN ('r2:slot:0','r2:slot:1','r2:slot:2','r2:slot:3')").all();
-  return result.results.flatMap(r=>{try{const x=JSON.parse(r.v);return validMirror(x)?[x]:[]}catch{return []}});
+  const rows=[];
+  for(let slot=0;slot<vaultSlots;slot++){
+    const obj=await env.VAULT.head(vaultKey(slot));const m=obj?.customMetadata;
+    const x={id:m?.id,bytes:Number(m?.bytes),created:Number(m?.created),slot};
+    if(obj&&obj.size===x.bytes&&validMirror(x))rows.push(x);
+  }
+  return rows;
 }
 async function mirrorBackup(env,id){
   if(!env.VAULT)return;
@@ -315,7 +320,7 @@ const archiveAuthorized=(req,env)=>matches(req,env.BACKUP_TOKEN)&&![env.BRIDGE_K
 async function vaultPart(env,id,n){
   const item=(await mirrorRows(env)).find(x=>x.id===id);
   if(!item||!Number.isInteger(n)||n<0||n*chunkSize>=item.bytes)return reply({},404);
-  if(!await reserveVault(env,'read'))return reply({error:'mirror read budget reached'},429);
+  if(!await reserveVault(env,'read').catch(()=>v2quota(env,'read')))return reply({error:'mirror read budget reached'},429);
   const offset=n*chunkSize,length=Math.min(chunkSize,item.bytes-offset);
   const object=await env.VAULT.get(vaultKey(item.slot),{range:{offset,length}});
   if(!object||object.customMetadata?.id!==id||object.size!==item.bytes)return reply({},404);
@@ -325,8 +330,13 @@ async function vaultPart(env,id,n){
 const omniSlots=3,omniKey=slot=>'omni/slot-'+slot+'.hbr';
 async function omniRows(env){
   if(!env.VAULT)return [];
-  const r=await env.DB.prepare("SELECT v FROM control WHERE k IN ('omni:slot:0','omni:slot:1','omni:slot:2')").all();
-  return r.results.flatMap(x=>{try{const m=JSON.parse(x.v);return validMirror(m)&&m.slot<omniSlots?[m]:[]}catch{return []}}).sort((a,b)=>b.created-a.created);
+  const rows=[];
+  for(let slot=0;slot<omniSlots;slot++){
+    const obj=await env.VAULT.head(omniKey(slot));const m=obj?.customMetadata;
+    const x={id:m?.id,bytes:Number(m?.bytes),created:Number(m?.created),slot};
+    if(obj&&obj.size===x.bytes&&validMirror(x))rows.push(x);
+  }
+  return rows.sort((a,b)=>b.created-a.created);
 }
 async function omniArchive(req,env,path){
   if(!archiveAuthorized(req,env))return denied();
@@ -338,7 +348,7 @@ async function omniArchive(req,env,path){
   const id=route[1],existing=rows.find(x=>x.id===id);
   if(req.method==='GET'){
     if(!existing)return reply({},404);
-    if(!await reserveVault(env,'read'))return reply({error:'vault read budget reached'},429);
+    if(!await reserveVault(env,'read').catch(()=>v2quota(env,'read')))return reply({error:'vault read budget reached'},429);
     const object=await env.VAULT.get(omniKey(existing.slot));
     if(!object||object.customMetadata?.id!==id||object.size!==existing.bytes)return reply({},404);
     return new Response(object.body,{headers:{'Content-Type':'application/octet-stream','Cache-Control':'no-store','Content-Length':String(existing.bytes)}});
@@ -371,7 +381,9 @@ async function omniArchive(req,env,path){
 async function vaultHealth(env){
   const {mirror,omni,bytes,omniBytes,total}=await vaultBytes(env);
   const budget=budgetOf(env);
-  return reply({enabled:!!env.VAULT,bucket:'hermes-bridge-vault',
+  const primary={};
+  try{for(const r of (await env.DB.prepare("SELECT k,v FROM control WHERE k LIKE 'v2:health:%'").all()).results)primary[r.k.slice(10)]=JSON.parse(r.v)}catch{}
+  return reply({primary_protocol:2,primary,enabled:!!env.VAULT,bucket:'hermes-bridge-vault',
     copies:mirror.length,bytes,last:Math.max(0,...mirror.map(x=>x.created)),
     omni_copies:omni.length,omni_bytes:omniBytes,total_bytes:total,
     budget_bytes:budget,free_bytes:Math.max(0,budget-total),
@@ -389,7 +401,12 @@ async function archiveWithVault(req,env,path,ctx){
   }
   if(!env.VAULT)return archive(req,env,path);
   if(auth&&part&&req.method==='GET'&&new URL(req.url).searchParams.get('source')==='r2')return vaultPart(env,part[1],Number(part[2]));
-  const result=await archive(req,env,path);
+  let result;
+  try{result=await archive(req,env,path)}catch(e){
+    if(auth&&req.method==='GET'&&path==='/backups')result=reply([]);
+    else if(auth&&part&&req.method==='GET')return vaultPart(env,part[1],Number(part[2]));
+    else throw e;
+  }
   if(auth&&req.method==='GET'&&path==='/backups'&&result.ok){
     const rows=await result.json();
     try{for(const r of await mirrorRows(env))if(!rows.some(x=>x.id===r.id))rows.push({id:r.id,bytes:r.bytes,created:r.created,backend:'r2'});}catch{}
@@ -404,9 +421,163 @@ async function archiveWithVault(req,env,path,ctx){
   return result;
 }
 
+// R2 primary vault v2. The index and blocks live in R2; D1 is not needed to recover.
+// Legacy backup objects are never deleted or rewritten by this protocol.
+const V2 = {hermes:{retain:4,max:128*1024*1024},omni:{retain:3,max:64*1024*1024},projects:{retain:3,max:256*1024*1024}};
+const V2BLOCK=4*1024*1024, V2TTL=1800, V2MAXBLOCKS=512;
+const v2hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
+const v2prefix=k=>'vault-v2/'+k+'/';
+const v2index=k=>v2prefix(k)+'index.json';
+const v2block=(k,id)=>v2prefix(k)+'blocks/'+id;
+const v2digest=async data=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),x=>x.toString(16).padStart(2,'0')).join('');
+function v2valid(k,x){
+  return x&&v2hex(x.id)&&Number.isSafeInteger(x.bytes)&&x.bytes>0&&x.bytes<=V2[k].max&&
+   Array.isArray(x.blocks)&&x.blocks.length>0&&x.blocks.length<=V2MAXBLOCKS&&
+   x.blocks.every(b=>b&&v2hex(b.id)&&Number.isSafeInteger(b.bytes)&&b.bytes>0&&b.bytes<=V2BLOCK)&&
+   x.blocks.reduce((n,b)=>n+b.bytes,0)===x.bytes;
+}
+async function v2read(env,k){
+  const obj=await env.VAULT.get(v2index(k));
+  if(!obj)return {etag:null,index:{version:2,rows:[],pending:null}};
+  const index=await obj.json();
+  if(index.version!==2||!Array.isArray(index.rows)||index.rows.length>V2[k].retain||
+    !index.rows.every(x=>v2valid(k,x)&&Number.isSafeInteger(x.created))||
+    (index.pending&&(!v2valid(k,index.pending)||!Number.isSafeInteger(index.pending.expires))))
+    throw Error('invalid vault index');
+  return {etag:obj.etag,index};
+}
+async function v2write(env,k,etag,index){
+  return !!await env.VAULT.put(v2index(k),JSON.stringify(index),{
+    onlyIf:etag?{etagMatches:etag}:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'}});
+}
+// Reserve a conservative R2-side quota independently of D1, so recovery still
+// works when D1 has been lost. Failed reservations stop operations rather than
+// silently resetting the monthly counter.
+async function v2quota(env,kind,units=1){
+  const key='vault-v2/quota/'+new Date().toISOString().slice(0,7)+'.json';
+  for(let n=0;n<3;n++){
+    const obj=await env.VAULT.get(key);
+    const q=obj?await obj.json():{read:0,write:0};
+    if(!Number.isSafeInteger(q.read)||!Number.isSafeInteger(q.write)||q.read<0||q.write<0)return false;
+    const limit=kind==='write'?20000:60000;
+    if(q[kind]+units>limit)return false;
+    q[kind]+=units;
+    if(await env.VAULT.put(key,JSON.stringify(q),{onlyIf:obj?{etagMatches:obj.etag}:{etagDoesNotMatch:'*'}}))return true;
+  }
+  return false;
+}
+async function v2owner(req,env){
+  const label=req.headers.get('X-Runner-Label')||'';
+  // This is a storage write guard, not a requirement for disaster recovery reads.
+  const owner=await env.DB.prepare('SELECT label,heartbeat FROM nodes WHERE id=1').first();
+  return owner?(label&&label===owner.label?label:null):(label||'local');
+}
+function v2refs(index){return new Set([...index.rows,...(index.pending?[index.pending]:[])].flatMap(x=>x.blocks.map(b=>b.id)));}
+async function v2gc(env,k,index){
+  // Only discard unreferenced blocks from the v2 namespace. Never touch old
+  // backup/omni slots, and never delete data referenced by a committed index.
+  const refs=v2refs(index);let cursor,rounds=0,total=0;
+  do{
+    const found=await env.VAULT.list({prefix:v2prefix(k)+'blocks/',limit:1000,cursor});
+    const garbage=[];
+    for(const obj of found.objects){
+      const id=obj.key.slice((v2prefix(k)+'blocks/').length);
+      if(refs.has(id))total+=obj.size;else garbage.push(obj.key);
+    }
+    if(garbage.length)await env.VAULT.delete(garbage);
+    cursor=found.truncated?found.cursor:undefined;
+    if(++rounds>6)throw Error('vault namespace too large; manual audit required');
+  }while(cursor);
+  return total;
+}
+async function v2route(req,env,path){
+  if(path==='/vault-v2/health'&&req.method==='GET'){
+    if(!env.VAULT)return reply({enabled:false,version:2},503);
+    if(!archiveAuthorized(req,env))return reply({enabled:true,version:2,primary:'R2'});
+    const kinds={};for(const k of Object.keys(V2)){
+      const {index}=await v2read(env,k);
+      kinds[k]={copies:index.rows.length,latest:index.rows[0]?.created||0,logical_bytes:index.rows.reduce((s,x)=>s+x.bytes,0),max_archive_bytes:V2[k].max};
+    }
+    return reply({enabled:true,version:2,primary:'R2',kinds});
+  }
+  if(!archiveAuthorized(req,env))return denied();
+  if(!env.VAULT)return reply({error:'private vault not bound'},503);
+  const route=path.match(/^\/vault-v2\/(hermes|omni|projects)(?:\/(begin|commit|[a-f0-9]{64})(?:\/([a-f0-9]{64}))?)?$/);
+  if(!route)return reply({},404);
+  const [,k,action,block]=route;
+  if(req.method==='GET'){
+    if(!await v2quota(env,'read'))return reply({error:'vault read budget'},429);
+    const {index}=await v2read(env,k);
+    if(!action)return reply(index.rows);
+    const row=[...index.rows,...(index.pending?[index.pending]:[])].find(x=>x.id===action);
+    const item=row?.blocks.find(x=>x.id===block);
+    if(!item)return reply({},404);
+    const object=await env.VAULT.get(v2block(k,block));
+    if(!object||object.size!==item.bytes+32||object.customMetadata?.id!==block)return reply({},404);
+    return new Response(object.body,{headers:{'Content-Type':'application/octet-stream','Cache-Control':'no-store','Content-Length':String(object.size)}});
+  }
+  const owner=await v2owner(req,env);if(!owner)return conflict();
+  if(!await v2quota(env,'write'))return reply({error:'vault write budget'},429);
+  const {etag,index}=await v2read(env,k);
+  if(req.method==='POST'&&action==='begin'){
+    const item=await readJson(req,128*1024);
+    if(!v2valid(k,item))return reply({error:'invalid checkpoint manifest'},400);
+    if(index.rows.some(x=>x.id===item.id))return reply({ready:true,missing:[]});
+    if(index.pending&&index.pending.expires>now()&&(index.pending.id!==item.id||index.pending.owner!==owner))return conflict();
+    if(index.pending?.id===item.id&&JSON.stringify(index.pending.blocks)!==JSON.stringify(item.blocks))return conflict();
+    const pending={id:item.id,bytes:item.bytes,blocks:item.blocks,owner,expires:now()+V2TTL};
+    const proposed={...index,pending};
+    if(!await v2write(env,k,etag,proposed))return conflict();
+    // Pending index locks this namespace during garbage collection. The fixed
+    // per-archive size and retention cap bound the complete reference set.
+    await v2gc(env,k,proposed);
+    const missing=[];for(const b of new Map(item.blocks.map(b=>[b.id,b])).values()){
+      const obj=await env.VAULT.head(v2block(k,b.id));
+      if(!obj)missing.push(b.id);
+      else if(obj.size!==b.bytes+32||obj.customMetadata?.id!==b.id)return reply({error:'existing block invalid; retained copies untouched'},409);
+    }
+    return reply({ready:false,missing});
+  }
+  if(req.method==='PUT'&&block&&v2hex(action)){
+    const p=index.pending,item=p?.blocks.find(x=>x.id===block);
+    if(!p||p.id!==action||p.owner!==owner||p.expires<=now()||!item||!req.body)return conflict();
+    const size=item.bytes+32,bytes=Number(req.headers.get('X-Archive-Bytes'));
+    if(bytes!==size)return reply({},413);
+    const hash=req.headers.get('X-Cipher-SHA256');if(!v2hex(hash))return reply({},400);
+    const packet=new Uint8Array(size);let offset=0;
+    for await(const part of req.body){if(offset+part.byteLength>size)return reply({},413);packet.set(part,offset);offset+=part.byteLength;}
+    if(offset!==size||await v2digest(packet)!==hash)return reply({error:'block integrity'},400);
+    const existing=await env.VAULT.head(v2block(k,block));
+    if(existing)return existing.size===size&&existing.customMetadata?.id===block?reply({ok:true}):conflict();
+    const put=await env.VAULT.put(v2block(k,block),packet,{onlyIf:{etagDoesNotMatch:'*'},customMetadata:{id:block,cipher_sha256:hash}});
+    return put?reply({ok:true}):conflict();
+  }
+  if(req.method==='POST'&&action==='commit'){
+    const body=await readJson(req);
+    if(!v2hex(body?.id))return reply({},400);
+    if(index.rows.some(x=>x.id===body.id))return reply({ok:true,id:body.id});
+    const p=index.pending;
+    if(!p||p.id!==body.id||p.owner!==owner||p.expires<=now())return conflict();
+    for(const b of new Map(p.blocks.map(b=>[b.id,b])).values()){
+      const obj=await env.VAULT.head(v2block(k,b.id));
+      if(!obj||obj.size!==b.bytes+32||obj.customMetadata?.id!==b.id)return reply({error:'incomplete checkpoint'},409);
+    }
+    const row={id:p.id,bytes:p.bytes,blocks:p.blocks,created:Math.max(now(),(index.rows[0]?.created||0)+1),backend:'r2-v2'};
+    if(!await v2write(env,k,etag,{version:2,rows:[row,...index.rows].slice(0,V2[k].retain),pending:null}))return conflict();
+    // D1 is a disposable operational summary, not the authoritative index.
+    try{
+      const meta={copies:Math.min(index.rows.length+1,V2[k].retain),latest:row.created,logical_bytes:[row,...index.rows].slice(0,V2[k].retain).reduce((n,x)=>n+x.bytes,0)};
+      await env.DB.prepare('INSERT INTO control(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind('v2:health:'+k,JSON.stringify(meta)).run();
+    }catch{}
+    return reply({ok:true,id:p.id});
+  }
+  return reply({},405);
+}
+
 async function handle(req,env,ctx){
   const path = new URL(req.url).pathname;
   const sql=(s,...args)=>env.DB.prepare(s).bind(...args);
+  if(path.startsWith('/vault-v2/'))return v2route(req,env,path);
   if(path==='/r2-health'&&req.method==='GET')return vaultHealth(env);
   if(path==='/r2-sync'&&req.method==='POST'){
     // Owner-triggered catch-up: mirror the newest durable archive into R2 right away

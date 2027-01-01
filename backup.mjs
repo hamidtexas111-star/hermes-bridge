@@ -1,4 +1,5 @@
 // Node 24, built-in cryptography. The Worker never receives the profile encryption key.
+import {v2client} from './vault-client.mjs';
 import {createCipheriv,createDecipheriv,createHash,randomBytes} from 'node:crypto';
 import {readFileSync,writeFileSync,mkdtempSync,rmSync,mkdirSync,renameSync,statSync,realpathSync,existsSync,copyFileSync} from 'node:fs';
 import {join,resolve,dirname,sep} from 'node:path';
@@ -100,9 +101,26 @@ async function main(){
   if(process.platform!=='win32'&&(statSync(keyfile).mode&0o077))throw Error('key permissions');
   const key=readFileSync(keyfile);
   if(key.length!==32)throw Error('key');
-  const remote=()=>{
+  const remote=async()=>{
     if(process.env.BACKUP_TOKEN===process.env.BRIDGE_KEY)throw Error('independent tokens required');
-    return storeClient(process.env.BRIDGE_URL,process.env.BACKUP_TOKEN);
+    const legacy=storeClient(process.env.BRIDGE_URL,process.env.BACKUP_TOKEN);
+    const primary=v2client(process.env.BRIDGE_URL,process.env.BACKUP_TOKEN,key,'hermes');
+    const enabled=await primary.supported();
+    const list=async()=>{
+      if(!enabled)return legacy.list();
+      const p=await primary.list();let old=[];
+      try{old=await legacy.list()}catch(e){if(!p.length)throw e;}
+      return [...p,...old.filter(x=>!p.some(y=>y.id===x.id))].sort((a,b)=>b.created-a.created);
+    };
+    return {list,
+      upload:async packet=>{
+        if(!enabled)return legacy.upload(packet,key);
+        const result=await primary.save(openArchive(packet,key));
+        console.log('R2 primary checkpoint verified; new blocks',result.uploaded,'reused blocks',result.reused);
+        return result.id;
+      },
+      recover:async item=>item.backend==='r2-v2'?primary.recover(item):openArchive(await legacy.download(item.id,item.bytes),key)
+    };
   };
   if(cmd==='create'){
     const tmp=mkdtempSync(join(tmpdir(),'hermes-save-'));
@@ -122,29 +140,40 @@ async function main(){
       if(!openArchive(readFileSync(dst+'.partial'),key).equals(plain))throw Error('write failed');
       renameSync(dst+'.partial',dst);
       console.log('Local encrypted backup verified',id);
-      if(arg==='--upload')console.log('Remote backup verified',await remote().upload(encrypted,key));
+      if(arg==='--upload')console.log('Remote backup verified',await (await remote()).upload(encrypted));
     }finally{rmSync(tmp,{recursive:true,force:true})}
     return;
   }
   if(cmd==='list'){
-    const rows=await remote().list();
+    const rows=await (await remote()).list();
     if(process.argv.includes('--json'))console.log(JSON.stringify(rows));
     else console.table(rows);
     return;
   }
+  if(cmd==='recover-latest'){
+    if(!arg?.endsWith('.zip')||(process.platform!=='win32'&&(statSync(dirname(arg)).mode&0o077)))throw Error('private output');
+    const store=await remote(),rows=await store.list();
+    if(!rows.length){console.log('EMPTY');return}
+    for(const item of rows){
+      try{const plain=await store.recover(item);if(plain.length<22||plain.readUInt32LE(0)!==0x04034b50)throw Error('bad ZIP');
+        writeFileSync(arg,plain,{flag:'wx',mode:0o600,flush:true});console.log(item.id);return}
+      catch(e){console.error('Checkpoint rejected; trying older verified copy.');}
+    }throw Error('all checkpoints failed');
+  }
   if(!arg||!/^[a-f0-9]{64}$/.test(arg))throw Error('invalid id');
   const local=join(dir,arg+'.hbr');
-  if(cmd==='upload'){const packet=readFileSync(local);if(hash(packet)!==arg)throw Error('hash');console.log(await remote().upload(packet,key));return}
+  if(cmd==='upload'){const packet=readFileSync(local);if(hash(packet)!==arg)throw Error('hash');console.log(await (await remote()).upload(packet));return}
   if(!['export','recover'].includes(cmd)||!output||!output.endsWith('.zip'))throw Error('usage');
   if(process.platform!=='win32'&&(statSync(dirname(output)).mode&0o077))throw Error('private folder required');
-  let packet;
+  let plain;
   if(cmd==='recover'){
-    const store=remote(),item=(await store.list()).find(x=>x.id===arg);
+    const store=await remote(),item=(await store.list()).find(x=>x.id===arg);
     if(!item)throw Error('not found');
-    packet=await store.download(arg,item.bytes);
-  }else packet=readFileSync(local);
-  if(hash(packet)!==arg)throw Error('wrong backup');
-  writeFileSync(output,openArchive(packet,key),{flag:'wx',mode:0o600,flush:true});
+    plain=await store.recover(item);
+  }else{
+    const packet=readFileSync(local);if(hash(packet)!==arg)throw Error('wrong backup');plain=openArchive(packet,key);
+  }
+  writeFileSync(output,plain,{flag:'wx',mode:0o600,flush:true});
   console.log('Verified ZIP exported. Import only into an isolated empty profile.');
 }
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){

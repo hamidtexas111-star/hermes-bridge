@@ -82,6 +82,7 @@ jobs:
           finally:
               proxy.terminate();proxy.wait(timeout=5);upstream.shutdown()
           PY
+      - run: node --test vault-v2.test.mjs
       - run: node deploy.mjs --dry-run
       - name: Show deployment targets
         run: |
@@ -109,6 +110,12 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           BRIDGE_KEY: ${{ secrets.BRIDGE_KEY }}
+          NODE_KEY: ${{ secrets.NODE_KEY }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          WORKER_NAME: ${{ vars.WORKER_NAME || 'hermes-bridge-1518610599' }}
+          DB_NAME: ${{ vars.DB_NAME || 'hermes-bridge-1518610599-db' }}
+          VAULT_BUCKET_NAME: ${{ vars.VAULT_BUCKET_NAME || 'hermes-bridge-vault' }}
+          VAULT_BUDGET_BYTES: ${{ vars.VAULT_BUDGET_BYTES || '8589934592' }}
           OWNER_ID: ${{ secrets.OWNER_ID }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}

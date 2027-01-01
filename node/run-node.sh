@@ -31,6 +31,10 @@ STANDBY_TIMEOUT=${STANDBY_TIMEOUT:-600}
 PROFILE=${HERMES_HOME:-$HOME/.hermes}
 VAULT=${BACKUP_DIR:-$HOME/.hermes-recovery}
 WORK=$HOME/.hermes-node
+PROJECT_DIR=${HERMES_PROJECT_DIR:-$HOME/.hermes-projects}
+PROJECT_STATE_WRITABLE=0
+PROJECT_MOUNT_MODE=:ro
+SKIP_FINAL=1 # do not publish partial or unverified restored profiles
 
 for v in BRIDGE_URL NODE_KEY BRIDGE_KEY BACKUP_TOKEN RECOVERY_KEY OMNI_INITIAL_PASSWORD OMNI_JWT_SECRET OMNI_API_KEY_SECRET; do
   [[ -n "${!v:-}" ]] || { echo "::error::missing required setting $v"; exit 1; }
@@ -45,7 +49,7 @@ JS
 
 echo "::notice::shift=${SHIFT_SECONDS}s backup=${BACKUP_EVERY}s supervise=${SUPERVISE_EVERY}s"
 mkdir -p "$PROFILE" "$VAULT" "$WORK"
-OMNI_DATA="$PROFILE/omniroute-data"
+OMNI_DATA=${HERMES_OMNI_DATA_DIR:-$HOME/.hermes-omniroute}
 chmod 700 "$VAULT" "$WORK"
 printf '%s' "$RECOVERY_KEY" | xxd -r -p > "$VAULT/recovery.key"
 chmod 600 "$VAULT/recovery.key"
@@ -132,9 +136,9 @@ cleanup_container() {
 # inside the profile directory so the same encrypted archive carries both services,
 # and the heavy ephemeral parts are pruned before every snapshot.
 prune_omni() {
-  rm -rf "$OMNI_DATA/logs" "$OMNI_DATA/db_backups" 2>/dev/null || true
-  find "$OMNI_DATA" -name '*.log' -delete 2>/dev/null || true
-  chmod -R a+rX "$OMNI_DATA" 2>/dev/null || true
+  # Runtime caches and logs are excluded by the independent archive builder.
+  # Do not delete files from a living router or weaken their permissions here.
+  return 0
 }
 repair_data() {
   # The archive only carries read-only files, so the router cannot open its SQLite
@@ -245,6 +249,7 @@ final_backup() {
   [[ "${BACKED_UP_ON_EXIT:-0}" == 1 ]] && return 0
   echo "::group::final backup"
   if declare -F omni_final_checkpoint >/dev/null; then omni_final_checkpoint || echo "::warning::independent router checkpoint not verified; earlier copies retained"; fi
+  if [[ "$PROJECT_STATE_WRITABLE" == 1 ]]; then node node/project-state.mjs save "$PROJECT_DIR" "$VAULT" "$WORK" || echo "::warning::project checkpoint failed; retained earlier copies"; fi
   if ! snapshot; then
     echo "::error::final backup not verified; retained remote snapshots remain intact"
     echo "::endgroup::"
@@ -272,35 +277,87 @@ docker pull --quiet "$IMAGE" || { echo "::error::could not pull the agent image"
 echo "::endgroup::"
 
 echo "::group::profile"
-RESTORE_ID=$(node backup.mjs list --json | node -e '
+# Restore into a fresh staging directory first. Never publish or back up a
+# partial import; preserve the prior working directory on any error.
+import_verified_zip() {
+  local archive=$1 stage prior
+  stage=$(mktemp -d "$(dirname "$PROFILE")/.hermes-restore.XXXXXX")
+  python3 - "$archive" <<'PYZIP' || return 1
+import sys,zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    if z.testzip() is not None: raise ValueError('archive CRC failure')
+PYZIP
+  if ! docker run --rm --name "$NAME-restore" -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
+      -v "$stage:/opt/data" -v "$archive:/tmp/restore.zip:ro" "$IMAGE" \
+      import --force $import_flags /tmp/restore.zip; then
+    echo "::warning::profile importer returned an error; refusing partial restore"
+    return 1
+  fi
+  if ! python3 - "$stage" <<'PYCHECK'
+import sqlite3,sys
+from pathlib import Path
+root=Path(sys.argv[1])
+if not (root/'config.yaml').is_file(): raise ValueError('configuration missing')
+for p in root.rglob('*'):
+    if not p.is_file() or p.is_symlink(): continue
+    try:
+        with p.open('rb') as f: isdb=f.read(16)==b'SQLite format 3\x00'
+    except PermissionError: raise
+    if isdb:
+        with sqlite3.connect(p.resolve().as_uri()+'?mode=ro',uri=True) as db:
+            if db.execute('PRAGMA quick_check').fetchone()!=('ok',): raise ValueError('SQLite integrity')
+PYCHECK
+  then echo "::warning::profile integrity test failed"; return 1; fi
+  prior="$(dirname "$PROFILE")/.hermes-before-$(date +%s)-$$"
+  if [[ -d "$PROFILE" ]]; then mv "$PROFILE" "$prior" || return 1; fi
+  if ! mv "$stage" "$PROFILE"; then [[ ! -d "$prior" ]] || mv "$prior" "$PROFILE"; return 1; fi
+  echo "Hermes profile import and SQLite integrity verified"
+}
+RESTORE_ID=""
+if ! RESTORE_ROWS=$(node backup.mjs list --json); then
+  echo "::error::cannot inspect remote snapshots; refusing to initialize empty profile"; exit 1
+fi
+if ! RESTORE_IDS=$(printf '%s' "$RESTORE_ROWS" | node -e '
   let raw="";process.stdin.on("data",c=>raw+=c).on("end",()=>{
-    try{process.stdout.write(JSON.parse(raw)[0]?.id||"")}catch{process.stdout.write("")}
-  });')
-if [[ -n "${RESTORE_ID:-}" ]]; then
-  echo "restoring $RESTORE_ID"
-  node backup.mjs recover "$RESTORE_ID" "$WORK/restore.zip"
-  # A profile migrated from another live host must not bring its bots or routines
-  # online here: the same bot token can only be polled by one machine at a time.
-  # The flags are documented for exactly this move; older images ignore the check.
-  import_flags=""
+    try{const rows=JSON.parse(raw);if(!Array.isArray(rows)||rows.some(x=>!/^[a-f0-9]{64}$/.test(x.id)))throw Error();process.stdout.write(rows.map(x=>x.id).join("\n"))}catch{process.exitCode=1}
+  });'); then echo "::error::invalid remote manifest"; exit 1; fi
+import_flags=""
+if [[ -n "$RESTORE_IDS" ]]; then
   if docker run --rm "$IMAGE" import --help 2>/dev/null | grep -q -- '--messaging-off'; then
     import_flags="${IMPORT_FLAGS:---keep-host --messaging-off --routines-paused}"
   else
-    echo "::warning::image does not know the import safety flags; importing the archive as-is"
+    echo "::error::image does not support safe restore flags; refusing to restore"; exit 1
   fi
-  # A cosmetic cleanup race (a plugin installed in the background while the import
-  # rewrites the tree) makes the importer exit non-zero after restoring everything;
-  # that must not abort a shift that can still serve.
-  docker run --rm --name "$NAME-restore" -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
-    -v "$PROFILE:/opt/data" -v "$WORK/restore.zip:/tmp/restore.zip:ro" "$IMAGE" \
-    import --force $import_flags /tmp/restore.zip \
-    || echo "::warning::the importer reported skipped files; continuing with what it restored"
-  RESTORE_ZIP="$WORK/restore.zip"
-  # The importer only knows Hermes' own files, so the carried credential store is
-  # unpacked here, ready for the injection once this gateway is answering.
-  restore_auth "$WORK/restore.zip"
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    candidate_zip="$WORK/restore-$candidate.zip"
+    echo "checking remote profile $candidate"
+    if node backup.mjs recover "$candidate" "$candidate_zip" && import_verified_zip "$candidate_zip"; then
+      RESTORE_ID="$candidate"
+      RESTORE_ZIP="$candidate_zip"
+      restore_auth "$RESTORE_ZIP"
+      break
+    fi
+    echo "::warning::checkpoint rejected; trying older verified version"
+  done <<< "$RESTORE_IDS"
+  [[ -n "$RESTORE_ID" ]] || { echo "::error::all restore candidates failed; earlier copies retained"; exit 1; }
 else
-  echo "no remote archive yet: starting with an empty profile"
+  echo "no remote archive yet; starting with an empty profile"
+fi
+# Migrate the router directory carried by legacy Hermes archives without
+# deleting data. When an independent directory already exists, preserve the
+# legacy copy in the imported profile until the standalone restore is verified.
+if [[ -d "$PROFILE/omniroute-data" && ! -e "$OMNI_DATA" ]]; then
+  mkdir -p "$(dirname "$OMNI_DATA")"
+  mv "$PROFILE/omniroute-data" "$OMNI_DATA" || { echo "::error::could not preserve legacy router directory"; exit 1; }
+fi
+# Independent project files are recovered before the process can modify them.
+if node node/project-state.mjs restore "$PROJECT_DIR" "$VAULT" "$WORK"; then
+  PROJECT_STATE_WRITABLE=1
+  PROJECT_MOUNT_MODE=""
+else
+  echo "::warning::project vault not verified; no project backups will be overwritten"
+  mkdir -p "$PROJECT_DIR"
 fi
 # hermes import --keep-host keeps this machine's host config, which is what we want for
 # the listener and the tunnel, but it also drops the archived model/provider setup. The
@@ -490,7 +547,7 @@ start_gateway() {
     -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
     -e API_SERVER_HOST=0.0.0.0 \
     -p 127.0.0.1:9120:9120 -p 127.0.0.1:8642:8642 \
-    -v "$PROFILE:/opt/data" --shm-size=1g "$IMAGE" gateway run >/dev/null
+    -v "$PROFILE:/opt/data" -v "$PROJECT_DIR:/workspace$PROJECT_MOUNT_MODE" -e HERMES_PROJECT_DIR=/workspace --shm-size=1g "$IMAGE" gateway run >/dev/null
 }
 start_gateway
 for i in $(seq 1 60); do
@@ -573,13 +630,11 @@ if [[ "$STANDBY" == 1 ]]; then
     SKIP_FINAL=1; SKIP_RELEASE=1
     if node backup.mjs recover "$LATEST_ID" "$WORK/restore-late.zip" \
         && docker stop "$NAME" >/dev/null \
-       && docker run --rm --name "$NAME-relate" -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
-            -v "$PROFILE:/opt/data" -v "$WORK/restore-late.zip:/tmp/restore.zip:ro" "$IMAGE" \
-            import --force $import_flags /tmp/restore.zip >/dev/null; then
+       && import_verified_zip "$WORK/restore-late.zip"; then
       RESTORE_ID=$LATEST_ID
       restore_auth "$WORK/restore-late.zip"
       configure_profile
-      docker restart "$NAME" >/dev/null 2>&1 || start_gateway
+      start_gateway
       for i in $(seq 1 40); do gateway_up && break; sleep 1; done
       if ! gateway_up; then echo "::error::gateway failed after restoring newest profile"; exit 1; fi
       # The import of the newest archive wiped the live store again; put it back.
@@ -605,6 +660,7 @@ if ! register_node; then SKIP_FINAL=1; SKIP_RELEASE=1; exit 1; fi
 docker pull --quiet "$OMNI_IMAGE" & OMNI_PULL=$!
 READY_MARK="${GITHUB_WORKSPACE:-$PWD}/.node-ready"
 touch "$WORK/ready" "$READY_MARK"
+SKIP_FINAL=0
 # A cancelled job is killed, not asked politely, so the trap cannot be relied on.
 # Taking a snapshot as soon as we are live keeps the loss window short.
 echo "initial snapshot"
@@ -751,6 +807,7 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
   if (( SECONDS >= next_backup )); then
     echo "periodic backup"
     start_omni_checkpoint
+    if [[ "$PROJECT_STATE_WRITABLE" == 1 ]]; then node node/project-state.mjs save "$PROJECT_DIR" "$VAULT" "$WORK" || echo "::warning::project checkpoint failed; retained earlier copies"; fi
     snapshot || echo "::warning::checkpoint not verified; retaining previous remote copies"
     next_backup=$((SECONDS+BACKUP_EVERY))
   fi

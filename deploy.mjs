@@ -22,22 +22,21 @@ if(!dry){
   if([BRIDGE_KEY,NODE_KEY,BOT_TOKEN,WEBHOOK_SECRET].includes(BACKUP_TOKEN))throw Error('BACKUP_TOKEN must be independent from every other key.');
   if((BOT_TOKEN||OWNER_ID||WEBHOOK_SECRET)&&!(BOT_TOKEN&&/^\d+$/.test(OWNER_ID||'')&&/^[a-zA-Z0-9_-]{32,128}$/.test(WEBHOOK_SECRET||'')))throw Error('Set all three Telegram secrets or leave all three empty.');
   // WORKER_NAME/DB_NAME keep an existing deployment in place when the repository moves.
-  config.name=WORKER_NAME||'hermes-bridge-'+repo;
+  if(!WORKER_NAME||!DB_NAME)throw Error('Set explicit existing WORKER_NAME and DB_NAME');
+  config.name=WORKER_NAME;
+  await cloud('/workers/scripts/'+encodeURIComponent(WORKER_NAME)+'/settings');
   const name=DB_NAME||config.name+'-db';
   const matches=(await cloud('/d1/database?name='+name)).filter(row=>row.name===name);
   if(matches.length>1)throw Error('Ambiguous database name');
-  const db=matches[0]||await cloud('/d1/database',{name});
+  const db=matches[0];
+  if(!db)throw Error('Existing D1 database not found; refusing accidental new database');
   if(!db.uuid||db.name!==name)throw Error('Missing matching D1 identity');
   config.d1_databases=[{binding:'DB',database_name:name,database_id:db.uuid}];
   // The private archive mirror lives in R2. It is part of every deployment so a
   // redeploy can never silently drop the binding and orphan the stored checkpoints.
   const bucket=VAULT_BUCKET_NAME||'hermes-bridge-vault';
-  const created=await fetch('https://api.cloudflare.com/client/v4/accounts/'+account+'/r2/buckets',{
-    headers:{authorization:'Bearer '+api,'content-type':'application/json'},
-    method:'POST',body:JSON.stringify({name:bucket}),redirect:'error',signal:AbortSignal.timeout(20000)});
-  const result=await created.json().catch(()=>({}));
-  const exists=(result.errors||[]).some(e=>e.code===10004);
-  if(!created.ok&&!exists)throw Error('R2 bucket unavailable, HTTP '+created.status);
+  const bucketInfo=await cloud('/r2/buckets/'+encodeURIComponent(bucket));
+  if(bucketInfo?.name!==bucket)throw Error('Existing R2 bucket not verified; refusing accidental new bucket');
   config.r2_buckets=[{binding:'VAULT',bucket_name:bucket}];
   config.vars={...(config.vars||{}),VAULT_BUDGET_BYTES:String(Number(VAULT_BUDGET_BYTES)||8*1024*1024*1024)};
 }
