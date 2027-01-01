@@ -50,17 +50,17 @@ async function save(data,vault,work){
 async function restore(data,vault,work){
   const store=settings(vault);let rows=[];const primary=await store.primary.supported();
   if(primary)rows=await store.primary.list();
-  try{rows.push(...await store.list())}catch(e){if(!rows.length)throw e;}
+  if(!rows.length)rows=await store.list();
   rows.sort((a,b)=>b.created-a.created);if(!rows.length){console.log('No independent router checkpoint yet; keeping recovered profile');return}
   mkdirSync(dirname(data),{recursive:true});
-  for(const item of rows){
+  for(const item of rows.slice(0,1)){
     const temp=mkdtempSync(join(work,'omni-restore-')),stage=mkdtempSync(join(dirname(data),'.omni-stage-'));let old;
     try{
       const plain=item.backend==='r2-v2'?await store.primary.recover(item):await store.get(item),archive=join(temp,'router.zip');writeFileSync(archive,plain,{mode:0o600});py('unpack',archive,stage);
       if(existsSync(data)){old=join(work,'omni-before-'+Date.now());renameSync(data,old)}
       try{renameSync(stage,data)}catch(e){if(old)renameSync(old,data);throw e}
       console.log('Independent OmniRoute profile restored and verified');return;
-    }catch{console.warn('An independent router checkpoint could not be restored; trying an older verified copy')}
+    }catch{console.warn('Latest independent router checkpoint could not be restored; refusing rollback')}
     finally{rmSync(temp,{recursive:true,force:true});rmSync(stage,{recursive:true,force:true})}
   }throw Error('no valid independent router checkpoint');
 }
