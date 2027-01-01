@@ -85,7 +85,7 @@ jobs:
               const latest=async()=> (kind==='hermes'?await legacy.list():await (await request('/omni-backups')).json()).sort((a,b)=>b.created-a.created)[0];
               let source;
               const transport=async(url,options)=>{
-                if(options.method!=='GET'){
+                if((options.method||'GET')!=='GET'){
                   if(!source||sourceOwner!=='53120525017'||await owner()!==sourceOwner)throw Error('source changed');
                   if(url.endsWith('/begin')||url.endsWith('/commit')){
                     if((await latest())?.id!==source.id)throw Error('archive changed');
