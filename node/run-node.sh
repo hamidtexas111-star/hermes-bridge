@@ -519,6 +519,8 @@ PYNAMED
 merge_migrated_config "${RESTORE_ZIP:-}"
 configure_profile
 configure_named_profiles
+# Same-profile host relocation only; credential fingerprints remain enforced.
+python3 node/repair-session-scope.py "$PROFILE"
 # An isolated Docker network lets the gateway reach OmniRoute by service name, not its own loopback.
 docker network inspect "$RUNTIME_NETWORK" >/dev/null 2>&1 || docker network create "$RUNTIME_NETWORK" >/dev/null
 echo "::endgroup::"
