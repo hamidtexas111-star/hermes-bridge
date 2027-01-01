@@ -60,7 +60,7 @@ api() { # api <path> <key> [json]
     --data "${3:-}"
 }
 node_body() { # node_body <url> <omni>
-  node -e 'process.stdout.write(JSON.stringify({url:process.argv[1],omni:process.argv[2]||"",label:process.env.HERMES_BACKUP_OWNER||""}))' "$1" "${2:-}"
+  node -e 'let diagnostics;try{diagnostics=JSON.parse(require("fs").readFileSync(process.argv[3],"utf8"))}catch{};process.stdout.write(JSON.stringify({url:process.argv[1],omni:process.argv[2]||"",label:process.env.HERMES_BACKUP_OWNER||"",diagnostics}))' "$1" "${2:-}" "$WORK/diagnostics.json"
 }
 register_node() {
   api /node/register "$NODE_KEY" "$(node_body "${NODE_URL:-}" "${OMNI_URL:-}")" >/dev/null \
@@ -182,7 +182,7 @@ keep_auth() { # keep_auth <archive> — mirror the live store into the archive
     candidate=$store
   fi
   [[ -n "$candidate" ]] || return 0
-  if [[ "$candidate" != "$store" ]]; then cp -f "$candidate" "$store" 2>/dev/null || return 0; fi
+  if [[ "$candidate" != "$store" ]] && ! cmp -s "$candidate" "$store"; then cp -f "$candidate" "$store" 2>/dev/null || return 0; fi
   chmod 600 "$store" 2>/dev/null || true
   python3 - "$archive" "$store" <<'PYAUTH' || true
 import shutil, sys, zipfile
@@ -228,6 +228,20 @@ inject_auth() { # inject_auth — write the carried store into the live containe
 }
 
 snapshot() {
+  local before after hint hint_epoch saved_id current
+  node node/stability.mjs guard "$WORK" || { echo "::warning::insufficient resources for profile backup; earlier copies retained"; return 1; }
+  before=$(node node/stability.mjs fingerprint "$PROFILE" 2>/dev/null) || before=""
+  # Cheap skip only when the previous verified copy still exists, and never
+  # indefinitely: full content verification at least every 15 minutes.
+  if [[ -n "$before" && -s "$WORK/profile-hint" && "${FORCE_SNAPSHOT:-0}" != 1 ]]; then
+    read -r hint hint_epoch saved_id < "$WORK/profile-hint" || true
+    current=$(date +%s)
+    if [[ "$before" == "$hint" && "$hint_epoch" =~ ^[0-9]+$ && "$saved_id" =~ ^[0-9a-f]{64}$ ]] &&
+      (( current >= hint_epoch && current - hint_epoch < 900 )) &&
+      node backup.mjs list --json | grep -Fq "\"$saved_id\""; then
+      echo "unchanged metadata; verified remote profile retained"; return 0
+    fi
+  fi
   prune_omni
   if docker exec "$NAME" hermes backup -o /tmp/rolling.zip >/dev/null 2>&1 \
      && docker cp "$NAME:/tmp/rolling.zip" "$WORK/rolling.zip" >/dev/null 2>&1; then
@@ -245,17 +259,30 @@ with zipfile.ZipFile(sys.argv[1]) as z:
 print(h.hexdigest())
 PY
     ) || fingerprint=""
-    if [[ -n "$fingerprint" && -s "$WORK/last-verified-profile" ]]; then
-      read -r previous previous_id < "$WORK/last-verified-profile" || true
-      if [[ "$previous" == "$fingerprint" && "$previous_id" =~ ^[0-9a-f]{64}$ ]] && node backup.mjs list --json | grep -Fq "\"$previous_id\""; then
-        echo "unchanged profile; verified remote copy retained"; return 0
+    # Keep the content-based optimization even when logs change metadata.
+    if [[ "${FORCE_SNAPSHOT:-0}" != 1 && -n "$fingerprint" && -s "$WORK/last-content-check" ]]; then
+      read -r previous previous_id hint_epoch < "$WORK/last-content-check" || true
+      current=$(date +%s)
+      if [[ "$previous" == "$fingerprint" && "$previous_id" =~ ^[0-9a-f]{64}$ && "$hint_epoch" =~ ^[0-9]+$ ]] &&
+        (( current >= hint_epoch && current - hint_epoch < 900 )) && node backup.mjs list --json | grep -Fq "\"$previous_id\""; then
+        echo "unchanged profile content; verified remote copy retained"
+        rm -f "$WORK/rolling.zip" "$WORK/rolling.zip.embed" "$WORK/auth-live.json"
+        docker exec "$NAME" rm -f /tmp/rolling.zip >/dev/null 2>&1 || true
+        return 0
       fi
     fi
     # The carried store is already embedded by keep_auth; here the archive is uploaded.
     output=$(SOURCE_ZIP="$WORK/rolling.zip" REMOTE_VERIFIED_ONLY=1 node backup.mjs create --upload) || { echo "$output"; echo "::warning::backup upload failed"; return 1; }
     echo "$output"
     remote_id=$(printf "%s\n" "$output" | awk '/Remote backup verified/{print $4}' | tail -1)
-    if [[ -n "$fingerprint" && "$remote_id" =~ ^[0-9a-f]{64}$ ]]; then printf "%s %s\n" "$fingerprint" "$remote_id" > "$WORK/last-verified-profile"; fi
+    if [[ -n "$fingerprint" && "$remote_id" =~ ^[0-9a-f]{64}$ ]]; then
+      printf "%s %s %s\n" "$fingerprint" "$remote_id" "$(date +%s)" > "$WORK/last-content-check"
+      after=$(node node/stability.mjs fingerprint "$PROFILE" 2>/dev/null) || after=""
+      if [[ -n "$before" && "$before" == "$after" ]]; then printf "%s %s %s\n" "$after" "$(date +%s)" "$remote_id" > "$WORK/profile-hint"; else rm -f "$WORK/profile-hint"; fi
+      # Only remove generated temporary copies after remote verification.
+      rm -f "$WORK/rolling.zip" "$WORK/rolling.zip.embed" "$WORK/auth-live.json"
+      docker exec "$NAME" rm -f /tmp/rolling.zip >/dev/null 2>&1 || true
+    fi
   else
     echo "::warning::archive failed"
     return 1
@@ -265,9 +292,26 @@ project_checkpoint() {
   [[ "$PROJECT_STATE_WRITABLE" == 1 ]] || return 0
   flock -w 20 "$WORK/project.lock" node node/project-state.mjs save "$PROJECT_DIR" "$VAULT" "$WORK"
 }
+queue_checkpoint() {
+  local state
+  if state=$(timeout 45 node node/stability.mjs queue "$VAULT"); then
+    printf '%s\n' "$state" > "$WORK/queue-backup-status"
+  else
+    printf 'failed\n' > "$WORK/queue-backup-status"
+    echo "::warning::queue checkpoint failed; retained earlier copies"
+  fi
+}
 periodic_data_checkpoint() {
-  project_checkpoint || echo "::warning::project checkpoint failed; retained earlier copies"
-  snapshot || echo "::warning::checkpoint not verified; retained previous remote copies"
+  if snapshot; then printf 'ok\n' > "$WORK/profile-backup-status"; else
+    printf 'failed\n' > "$WORK/profile-backup-status"
+    echo "::warning::checkpoint not verified; retained previous remote copies"
+  fi
+  if node node/stability.mjs guard "$WORK"; then
+    project_checkpoint || echo "::warning::project checkpoint failed; retained earlier copies"
+    queue_checkpoint
+  else
+    printf 'skipped\n' > "$WORK/queue-backup-status"
+  fi
 }
 final_backup() {
   [[ "${BACKED_UP_ON_EXIT:-0}" == 1 ]] && return 0
@@ -275,11 +319,12 @@ final_backup() {
   if [[ -n "${PERIODIC_SAVE_PID:-}" ]]; then wait "$PERIODIC_SAVE_PID" || true; PERIODIC_SAVE_PID=""; fi
   if declare -F omni_final_checkpoint >/dev/null; then omni_final_checkpoint || echo "::warning::independent router checkpoint not verified; earlier copies retained"; fi
   project_checkpoint || echo "::warning::project checkpoint failed; retained earlier copies"
-  if ! snapshot; then
+  if ! FORCE_SNAPSHOT=1 snapshot; then
     echo "::error::final backup not verified; retained remote snapshots remain intact"
     echo "::endgroup::"
     return 1
   fi
+  queue_checkpoint
   BACKED_UP_ON_EXIT=1
   echo "::endgroup::"
 }
@@ -692,12 +737,12 @@ SKIP_FINAL=0
 # A cancelled job is killed, not asked politely, so the trap cannot be relied on.
 # Taking a snapshot as soon as we are live keeps the loss window short.
 echo "initial snapshot"
-snapshot || echo "::warning::initial checkpoint not verified"
+if snapshot; then printf 'ok\n' > "$WORK/profile-backup-status"; else printf 'failed\n' > "$WORK/profile-backup-status"; echo "::warning::initial checkpoint not verified"; fi
 echo "::endgroup::"
 
 echo "::group::omniroute"
 start_omni_checkpoint() {
-  [[ "${OMNI_STATE_WRITABLE:-0}" == 1 ]] && omni_up || return 0
+  [[ "${OMNI_STATE_WRITABLE:-0}" == 1 ]] && omni_up && node node/stability.mjs guard "$WORK" || return 0
   if [[ -z "${OMNI_SAVE_PID:-}" ]] || ! kill -0 "$OMNI_SAVE_PID" 2>/dev/null; then
     [[ -n "${OMNI_SAVE_PID:-}" ]] && wait "$OMNI_SAVE_PID" || true
     node node/omni-state.mjs save "$OMNI_DATA" "$VAULT" "$WORK" & OMNI_SAVE_PID=$!
@@ -750,6 +795,8 @@ run_omni() {
   docker run -d --name "$OMNI_NAME" --restart no --network "$RUNTIME_NETWORK" --network-alias omniroute \
     -e DATA_DIR=/app/data -e HOSTNAME=0.0.0.0 -e PORT="$OMNI_PORT" -e NODE_ENV=production \
     -e REQUIRE_API_KEY=false \
+    -e FETCH_CONNECT_TIMEOUT_MS="${OMNI_FETCH_CONNECT_TIMEOUT_MS:-25000}" \
+    -e FETCH_TIMEOUT_MS="${OMNI_FETCH_TIMEOUT_MS:-300000}" \
     -e INITIAL_PASSWORD="$OMNI_INITIAL_PASSWORD" \
     -e JWT_SECRET="$OMNI_JWT_SECRET" \
     -e API_KEY_SECRET="$OMNI_API_KEY_SECRET" \
@@ -849,9 +896,10 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
 
     # Distinguish an application outage from a transport outage. Never replace
     # a healthy tunnel merely because its local process is restarting.
+    hlocal=down; hpath=unknown; olocal=down; opath=unknown; provider_state=unknown
     if gateway_up; then
-      gw_misses=0
-      if probe_public "$NODE_URL"; then tunnel_misses=0; else tunnel_misses=$((tunnel_misses+1)); fi
+      hlocal=ok; gw_misses=0
+      if probe_public "$NODE_URL"; then hpath=ok; tunnel_misses=0; else hpath=down; tunnel_misses=$((tunnel_misses+1)); fi
       if (( tunnel_misses >= 3 )); then
         echo "::warning::agent transport failed repeatedly while gateway is healthy"
         kill "$AGENT_TUNNEL_PID" >/dev/null 2>&1 || true
@@ -884,8 +932,9 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
 
     # Router local health is distinct from its dashboard's transport. Do not
     # rewrite SQLite provider configuration during a live recovery.
-    if omni_up; then
-      omni_misses=0
+    if health=$(curl -fsS --max-time 4 --max-filesize 65536 "http://127.0.0.1:$OMNI_PORT/api/monitoring/health" 2>/dev/null); then
+      olocal=ok; omni_misses=0
+      provider_state=$(printf '%s' "$health" | node node/stability.mjs providers) || provider_state=unknown
       if panel_proxy_up; then
         panel_local_misses=0
       else
@@ -896,7 +945,7 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
         fi
       fi
       if [[ -n "$OMNI_URL" ]] && (( panel_local_misses == 0 )); then
-        if probe_panel "$OMNI_URL"; then panel_misses=0; else panel_misses=$((panel_misses+1)); fi
+        if probe_panel "$OMNI_URL"; then opath=ok; panel_misses=0; else opath=down; panel_misses=$((panel_misses+1)); fi
         if (( panel_misses >= 3 )); then
           echo "::warning::OmniRoute panel transport failed while router is healthy"
           [[ -z "${OMNI_TUNNEL_PID:-}" ]] || kill "$OMNI_TUNNEL_PID" >/dev/null 2>&1 || true
@@ -930,6 +979,12 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
         fi
       fi
     fi
+
+    # Attach observations to the next existing heartbeat, without extra probes.
+    node node/stability.mjs diagnostics "$WORK" "$hlocal" "$hpath" "$olocal" "$opath" "$provider_state" \
+      "$(cat "$WORK/profile-backup-status" 2>/dev/null || echo unknown)" \
+      "$(cat "$WORK/queue-backup-status" 2>/dev/null || echo unknown)" > "$WORK/diagnostics.tmp" && \
+      mv "$WORK/diagnostics.tmp" "$WORK/diagnostics.json" || true
 
     # 4) if a newer shift somehow owns the front door, stand down without touching
     #    its registration or its archives.
