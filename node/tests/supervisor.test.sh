@@ -210,10 +210,15 @@ check "the standby says it is waiting" 'grep -q "waiting for the serving shift" 
 touch "$STATE/free"
 wait_for "the standby takes over once the address is free" \
   '[ "$(grep -c "\"kind\":\"register\"" "$STATE/bridge.log")" -gt '"$before"' ]'
-kill "$STANDBY_PID" 2>/dev/null; wait "$STANDBY_PID" 2>/dev/null
+# Wait for the same fake standby to finish its second (panel) registration.
+# Killing the asynchronous shell function was racy: its child could log a
+# registration during the next scenario and falsely blame the duplicate.
+wait_for "the standby finishes its panel setup" 'grep -q "OmniRoute panel tunnel ready" "$STATE/standby.log"'
+rm -f "$STATE/free"
+wait_for "the standby stands down when the simulated owner returns" 'grep -q "owns the front door" "$STATE/standby.log"'
+kill "$STANDBY_PID" 2>/dev/null || true; wait "$STANDBY_PID" 2>/dev/null || true
 
 # 6) a recovery dispatch must not fight a healthy shift ---------------------------
-rm -f "$STATE/free"
 before=$(grep -c '"kind":"register"' "$STATE/bridge.log")
 run_shift GITHUB_RUN_ID=444
 check "a duplicate shift stands down instead" 'grep -q "is already serving" "$STATE/standby.log"'
