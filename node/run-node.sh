@@ -77,18 +77,25 @@ heartbeat() {
   # Two misses in a row would let the front door consider us stale, so re-register.
   register_node || true
 }
-gateway_up() {
+http_ready() { # Only real HTTP responses, not curl failure or 5xx.
   local code
-  code=$(curl -sS -o /dev/null --max-time 5 -w '%{http_code}' http://127.0.0.1:9120/api/status 2>/dev/null || echo 000)
-  [[ "$code" != 000 ]]
+  code=$(curl -sS -o /dev/null --max-time "$2" -w '%{http_code}' "$1" 2>/dev/null) || return 1
+  [[ "$code" =~ ^(2[0-9][0-9]|301|302|303|307|308|401|403)$ ]]
+}
+gateway_up() {
+  http_ready http://127.0.0.1:9120/api/status 5
 }
 omni_up() {
   curl -sfo /dev/null --max-time 4 "http://127.0.0.1:$OMNI_PORT/api/monitoring/health" 2>/dev/null
 }
-probe_public() { # probe_public <url> — is the tunnel actually forwarding?
-  local code
-  code=$(curl -sS -o /dev/null --max-time 8 -w '%{http_code}' "$1/api/status" 2>/dev/null || echo 000)
-  [[ "$code" =~ ^(200|301|302|401|403)$ ]]
+probe_public() {
+  http_ready "$1/api/status" 8
+}
+probe_panel() {
+  http_ready "$1/api/monitoring/health" 8
+}
+panel_proxy_up() {
+  curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$OMNI_PANEL_PORT/api/monitoring/health" 2>/dev/null
 }
 
 read_owner() { # "<label>\t<stale>" or "\t" when nobody is registered
@@ -593,14 +600,14 @@ NODE_URL=""
 OMNI_URL=""
 # start_tunnel <local port> <log file> -> sets TUNNEL_URL and TUNNEL_PID
 start_tunnel() {
-  local port=$1 log=$2 attempt
+  local port=$1 log=$2 max_attempts=${3:-5} polls=${4:-40} attempt
   TUNNEL_URL=""
-  for attempt in 1 2 3 4 5; do
+  for attempt in $(seq 1 "$max_attempts"); do
     : >"$log"
     cloudflared tunnel --no-autoupdate --protocol http2 --url "http://127.0.0.1:$port" \
       >"$log" 2>&1 &
     TUNNEL_PID=$!
-    for _ in $(seq 1 40); do
+    for _ in $(seq 1 "$polls"); do
       TUNNEL_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | head -1 || true)
       [[ -n "$TUNNEL_URL" ]] && return 0
       grep -q 'provisioning failed' "$log" && break
@@ -610,7 +617,7 @@ start_tunnel() {
     wait "$TUNNEL_PID" >/dev/null 2>&1 || true
     echo "::warning::tunnel on port $port attempt $attempt failed, backing off"
     tail -3 "$log" || true
-    sleep $((attempt*40))
+    if (( attempt < max_attempts )); then sleep $((attempt*40)); fi
   done
   return 1
 }
@@ -702,6 +709,7 @@ omni_final_checkpoint() {
   node node/omni-state.mjs save "$OMNI_DATA" "$VAULT" "$WORK"
 }
 start_panel_proxy() {
+  local attempts=${1:-10}
   [[ -n "${PANEL_PROXY_PID:-}" ]] && kill "$PANEL_PROXY_PID" >/dev/null 2>&1 || true
   node --input-type=commonjs - "$OMNI_PORT" "$OMNI_PANEL_PORT" <<'JS' &
 const http=require("node:http"), path=require("node:path");
@@ -728,7 +736,7 @@ const server=http.createServer((req,res)=>{
 server.listen(listen,"127.0.0.1");
 JS
   PANEL_PROXY_PID=$!
-  for i in $(seq 1 10); do
+  for i in $(seq 1 "$attempts"); do
     curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$OMNI_PANEL_PORT/api/monitoring/health" && return 0
     sleep 1
   done
@@ -815,7 +823,7 @@ next_backup=$((SECONDS+BACKUP_EVERY))
 next_beat=$SECONDS
 next_supervise=$((SECONDS+SUPERVISE_EVERY))
 next_owner=$((SECONDS+OWNER_CHECK_EVERY))
-tunnel_misses=0; gw_misses=0; omni_misses=0
+tunnel_misses=0; gw_misses=0; omni_misses=0; panel_misses=0; panel_retry_after=0; panel_local_misses=0
 while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
   if (( SECONDS >= next_beat )); then
     heartbeat
@@ -839,31 +847,34 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
   if (( SECONDS >= next_supervise )); then
     next_supervise=$((SECONDS+SUPERVISE_EVERY))
 
-    # 1) the agent tunnel can die on its own; without this the stable address would
-    #    point at a dead tunnel until the shift ends.
-    if probe_public "$NODE_URL"; then tunnel_misses=0; else tunnel_misses=$((tunnel_misses+1)); fi
-    if (( tunnel_misses >= 3 )); then
-      echo "::warning::the agent tunnel stopped answering; reopening it"
-      kill "$AGENT_TUNNEL_PID" >/dev/null 2>&1 || true
-      if start_tunnel 9120 "$WORK/tunnel.log"; then
-        NODE_URL="$TUNNEL_URL"; AGENT_TUNNEL_PID=$TUNNEL_PID; tunnel_misses=0
-        register_node || true
-        echo "::notice::agent tunnel recovered"
-      else
-        echo "::error::could not reopen the agent tunnel"
-        tunnel_misses=0
-      fi
-    fi
-
-    # 2) the gateway itself can be killed (OOM); restart it, and if it cannot come
-    #    back, hand over instead of serving errors for hours.
+    # Distinguish an application outage from a transport outage. Never replace
+    # a healthy tunnel merely because its local process is restarting.
     if gateway_up; then
       gw_misses=0
+      if probe_public "$NODE_URL"; then tunnel_misses=0; else tunnel_misses=$((tunnel_misses+1)); fi
+      if (( tunnel_misses >= 3 )); then
+        echo "::warning::agent transport failed repeatedly while gateway is healthy"
+        kill "$AGENT_TUNNEL_PID" >/dev/null 2>&1 || true
+        # One bounded repair attempt: lengthy provisioning backoff must not
+        # starve the other service or the regular heartbeat.
+        if start_tunnel 9120 "$WORK/tunnel.log" 1 8; then
+          NODE_URL="$TUNNEL_URL"; AGENT_TUNNEL_PID=$TUNNEL_PID
+          register_node || true
+          echo "::notice::agent tunnel recovered"
+        else
+          echo "::warning::agent transport recovery attempt failed"
+        fi
+        tunnel_misses=0
+      fi
     else
+      tunnel_misses=0
       gw_misses=$((gw_misses+1))
       echo "::warning::gateway is not answering (${gw_misses})"
       if (( gw_misses == 2 )); then
-        docker restart "$NAME" >/dev/null 2>&1 || start_gateway
+        if ! timeout 20 docker restart "$NAME" >/dev/null 2>&1; then
+          if ! timeout 5 docker inspect "$NAME" >/dev/null 2>&1; then start_gateway
+          else echo "::warning::gateway restart did not finish"; fi
+        fi
       fi
       if (( gw_misses >= 10 )); then
         echo "::error::the gateway cannot be recovered inside this shift"
@@ -871,19 +882,38 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
       fi
     fi
 
-    # 3) the router: restart it, stop advertising it while it is down, advertise it
-    #    again once it is back.
+    # Router local health is distinct from its dashboard's transport. Do not
+    # rewrite SQLite provider configuration during a live recovery.
     if omni_up; then
       omni_misses=0
-      if [[ -z "${PANEL_PROXY_PID:-}" ]] || ! kill -0 "$PANEL_PROXY_PID" 2>/dev/null; then start_panel_proxy || echo "::warning::panel proxy unavailable"; fi
-      if [[ -z "$OMNI_URL" ]]; then
-        if start_tunnel "$OMNI_PANEL_PORT" "$WORK/tunnel-omni.log"; then
-          OMNI_URL="$TUNNEL_URL"; OMNI_TUNNEL_PID=$TUNNEL_PID
+      if panel_proxy_up; then
+        panel_local_misses=0
+      else
+        panel_local_misses=$((panel_local_misses+1))
+        panel_misses=0
+        if [[ -z "${PANEL_PROXY_PID:-}" ]] || ! kill -0 "$PANEL_PROXY_PID" 2>/dev/null || (( panel_local_misses >= 2 )); then
+          if start_panel_proxy 3; then panel_local_misses=0; else echo "::warning::panel proxy unavailable"; fi
+        fi
+      fi
+      if [[ -n "$OMNI_URL" ]] && (( panel_local_misses == 0 )); then
+        if probe_panel "$OMNI_URL"; then panel_misses=0; else panel_misses=$((panel_misses+1)); fi
+        if (( panel_misses >= 3 )); then
+          echo "::warning::OmniRoute panel transport failed while router is healthy"
+          [[ -z "${OMNI_TUNNEL_PID:-}" ]] || kill "$OMNI_TUNNEL_PID" >/dev/null 2>&1 || true
+          OMNI_TUNNEL_PID=""; OMNI_URL="";
+          heartbeat
+        fi
+      fi
+      if [[ -z "$OMNI_URL" ]] && (( panel_local_misses == 0 && SECONDS >= panel_retry_after )); then
+        panel_retry_after=$((SECONDS+120))
+        if start_tunnel "$OMNI_PANEL_PORT" "$WORK/tunnel-omni.log" 1 8; then
+          OMNI_URL="$TUNNEL_URL"; OMNI_TUNNEL_PID=$TUNNEL_PID; panel_misses=0
           register_node || true
           echo "::notice::OmniRoute panel recovered"
         fi
       fi
     else
+      panel_misses=0; panel_local_misses=0
       omni_misses=$((omni_misses+1))
       echo "::warning::omniroute is not answering (${omni_misses})"
       if (( omni_misses == 2 )); then
@@ -892,11 +922,12 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
         OMNI_TUNNEL_PID=""
         heartbeat
       fi
-      # restart on the second miss, then back off to roughly once every five minutes
+      # Restart the existing process, preserving configuration and provider data.
       if (( omni_misses == 2 )) || (( omni_misses % 6 == 0 )); then
-        repair_data
-        heal_router_egress
-        run_omni
+        if ! timeout 20 docker restart "$OMNI_NAME" >/dev/null 2>&1; then
+          if ! timeout 5 docker inspect "$OMNI_NAME" >/dev/null 2>&1; then run_omni
+          else echo "::warning::router restart did not finish"; fi
+        fi
       fi
     fi
 
