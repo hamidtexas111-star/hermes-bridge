@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: 6b5a5877f987e9d442fe6c16c5ba22ccdc97597e
+          ref: a17e74f013c8f40fa5b59c75ab5e1724f1cf8836
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
@@ -78,3 +78,56 @@ jobs:
           fi
           test -s "$temp/profile/config.yaml"
           echo "Official offline import succeeded with nonempty config."
+
+          # Mirror the v7 migration locally. Never publish the test state or print
+          # paths/content from the recovered user's profile.
+          python3 -I - "$temp" <<'PY'
+          import json, os, pathlib, sys, zipfile
+          root=pathlib.Path(sys.argv[1]); profile=root/'profile'
+          with zipfile.ZipFile(root/'hermes.zip') as z:
+              conf=z.read('config.yaml')
+              if not conf.strip(): raise ValueError('empty config')
+              (profile/'config.yaml').write_bytes(conf)
+              os.chmod(profile/'config.yaml',0o600)
+              if 'node-auth.json' in z.namelist():
+                  payload=z.read('node-auth.json')
+                  data=json.loads(payload)
+                  if data.get('providers') or data.get('credential_pool'):
+                      (profile/'auth.json').write_bytes(payload)
+                      os.chmod(profile/'auth.json',0o600)
+          (profile/'runtime-home/.local/bin').mkdir(parents=True,exist_ok=True)
+          (profile/'runtime-home/bin').mkdir(parents=True,exist_ok=True)
+          (root/'workspace').mkdir(mode=0o700)
+          PY
+          python3 node/durable-state.py pack "$temp/runtime.zip" "$temp/profile" "$temp/workspace"
+          size=$(stat -c %s "$temp/runtime.zip")
+          [ "$size" -le 402653184 ] || { echo "Runtime archive exceeds configured limit"; exit 1; }
+          mkdir -m 700 "$temp/unpacked"
+          python3 node/durable-state.py unpack "$temp/runtime.zip" "$temp/unpacked"
+          cmp -s "$temp/profile/config.yaml" "$temp/unpacked/profile/config.yaml"
+          echo "Actual profile passed v7 complete-state pack/unpack and SQLite checks; compressed bytes: $size"
+          # Use an isolated, network-disabled container and synthetic access credentials
+          # to confirm the recovered profile is bootable with the persistent HOME.
+          name="hermes-recovery-v7-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true; sudo rm -rf -- "$temp"' EXIT
+          image_path=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" | sed -n 's/^PATH=//p' | head -1)
+          [ -n "$image_path" ] || image_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          docker run -d --name "$name" --network none --log-driver none \
+            -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
+            -e HERMES_HOME=/opt/data -e HOME=/opt/data/runtime-home \
+            -e PATH="/opt/data/runtime-home/.local/bin:/opt/data/runtime-home/bin:$image_path" \
+            -e XDG_DATA_HOME=/opt/data/runtime-home/.local/share -e XDG_CONFIG_HOME=/opt/data/runtime-home/.config \
+            -e XDG_CACHE_HOME=/tmp/hermes-cache -e API_SERVER_HOST=0.0.0.0 \
+            -e HERMES_DASHBOARD_BASIC_AUTH_USERNAME=isolated-test \
+            -e HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="$(openssl rand -hex 32)" \
+            -e HERMES_DASHBOARD_BASIC_AUTH_SECRET="$(openssl rand -hex 32)" \
+            -v "$temp/unpacked/profile:/opt/data" -v "$temp/unpacked/workspace:/workspace" \
+            -e HERMES_PROJECT_DIR=/workspace -e TERMINAL_CWD=/workspace \
+            "$image" gateway run >/dev/null
+          ready=0
+          for i in $(seq 1 60); do
+            if docker exec "$name" python -c 'import urllib.request; r=urllib.request.urlopen("http://127.0.0.1:9120/api/status",timeout=2); assert 200<=r.status<300' >/dev/null 2>&1; then ready=1; break; fi
+            sleep 2
+          done
+          [ "$ready" = 1 ] || { echo "Isolated recovered Gateway did not become healthy; private output suppressed"; exit 1; }
+          echo "Recovered v7 Gateway answered its local health endpoint in an offline container."
