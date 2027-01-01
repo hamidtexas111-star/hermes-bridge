@@ -291,8 +291,8 @@ function monitorPage(){
 const by=id=>document.getElementById(id);
 const words={ok:'سالم',down:'قطع',low:'کمبود',failed:'خطا',skipped:'موکول‌شده',degraded:'اختلال',unknown:'نامشخص',reachable:'پاسخ می‌دهد',auth_required:'ورود لازم است',unavailable:'بدون پاسخ',unexpected:'پاسخ غیرمنتظره',unpublished:'منتشر نشده',unsupported:'مسیر پشتیبانی نمی‌شود'};
 const titles={hermes_local:'Hermes داخلی',hermes_path:'مسیر Hermes',omni_local:'OmniRoute داخلی',omni_path:'مسیر OmniRoute',providers:'ارائه‌دهنده‌ها',disk:'دیسک',memory:'RAM',profile_backup:'بکاپ Hermes',queue_backup:'بکاپ صف'};
-const kindNames={hermes:'حافظه و نشست Hermes',omni:'تنظیمات OmniRoute',projects:'فایل‌های پروژه',tasks:'صف وظایف'};
-const retention={hermes:4,omni:3,projects:3,tasks:3};
+const kindNames={runtime:'کل داده و محیط Hermes',hermes:'آرشیو قدیمی Hermes',omni:'تنظیمات OmniRoute',projects:'فایل‌های پروژه',tasks:'صف وظایف'};
+const retention={runtime:3,hermes:4,omni:3,projects:3,tasks:3};
 const quotaNames={write:'بودجه نوشتن',read:'بودجه خواندن',restore:'بودجه بازیابی'};
 const fmt=new Intl.NumberFormat('fa-IR',{maximumFractionDigits:1}),time=new Intl.DateTimeFormat('fa-IR',{timeZone:'Asia/Tehran',hour:'2-digit',minute:'2-digit',second:'2-digit'}),date=new Intl.DateTimeFormat('fa-IR',{timeZone:'Asia/Tehran',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
 const num=x=>Number.isFinite(x)?fmt.format(x):'—';
@@ -323,7 +323,7 @@ function render(x){
   set('uptime',r.fresh?ago(r.uptime):'—');set('releaseInfo',m.release?'Commit: '+m.release:'مدت ثبت رانر فعلی');
   set('r2Value',bytes(storage.total_bytes));const usage=storage.budget_bytes>0&&Number.isFinite(storage.total_bytes)?storage.total_bytes/storage.budget_bytes*100:null;
   set('r2Info',usage===null?'سقف داخلی نامشخص':num(usage)+'٪ از سقف داخلی');
-  const hp=p.hermes;set('latestProfile',hp?.latest?ago(Math.max(0,t-hp.latest))+' قبل':'—');set('latestProfileInfo',hp?.latest?when(hp.latest)+' · ایجاد نسخه':'هنوز نسخه‌ای گزارش نشده');
+  const hp=(p.runtime?.copies?p.runtime:p.hermes);set('latestProfile',hp?.latest?ago(Math.max(0,t-hp.latest))+' قبل':'—');set('latestProfileInfo',hp?.latest?when(hp.latest)+' · ایجاد نسخه':'هنوز نسخه‌ای گزارش نشده');
   if(r.fresh&&!d.fresh)addAlert(issues,'warn','گزارش داخلی رانر تازه نیست؛ آمار RAM، دیسک و مدل‌ها را پس از دریافت گزارش جدید ببینید.');
   if(c?.fresh){for(const [name,v] of [['Hermes',c.hermes],['OmniRoute',c.omni]])if(v&&['unavailable','unexpected','unpublished','unsupported'].includes(v.state))addAlert(issues,'bad',name+': '+word(v.state)+' در آخرین تست دسترسی.')}
   if(d.fresh){for(const k of ['hermes_local','omni_local','hermes_path','omni_path','providers','disk','memory','profile_backup','queue_backup'])if(['down','failed','low','degraded','skipped'].includes(s[k]))addAlert(issues,tone(s[k]),titles[k]+': '+word(s[k]));}
@@ -341,10 +341,10 @@ function render(x){
   badge('r2Badge',storage.enabled?'ok':'unknown',storage.enabled?'Binding فعال':'R2 تأیید نشده');bar('storageBar',usage,usage>=80?'warn':'good');
   set('v2Size',bytes(storage.v2_referenced_bytes));set('legacySize',bytes(storage.legacy_bytes));set('storeFree',bytes(storage.free_bytes));
   const cards=by('backupCards');cards.replaceChildren();
-  for(const kind of ['hermes','omni','projects','tasks']){
+  for(const kind of ['runtime','hermes','omni','projects','tasks']){
     const z=p[kind],known=z&&!z.unknown&&!z.unavailable&&Number.isFinite(z.copies),card=el('article','backup'),top=el('div','backup-top'),b=el('span','badge '+(known&&z.copies>0?'good':'neutral'),known?(z.pending?'در حال ثبت':z.copies>0?'نسخه ثبت شده':'بدون نسخه'):'نامشخص');
     top.append(el('h3','',kindNames[kind]),b);card.append(top,el('div','backup-count',known?num(z.copies)+' / '+num(retention[kind])+' نسخه':'—'),el('small','',known?bytes(z.referenced_bytes)+' حجم مرجع':'اولین گزارش در دسترس نیست'));
-    const bars=el('div','copy-dots');bars.setAttribute('aria-hidden','true');for(let j=0;j<retention[kind];j++)bars.append(el('i',known&&j<z.copies?'on':''));card.append(bars,el('div','backup-date',known&&z.latest?'آخرین ایجاد: '+when(z.latest)+' · '+ago(Math.max(0,t-z.latest))+' قبل':'زمان ایجاد: نامشخص'));if(kind==='tasks'||kind==='hermes'){const state=kind==='tasks'?s.queue_backup:s.profile_backup,attempt=kind==='tasks'?m.queue_attempt_at:m.profile_attempt_at;card.append(el('div','backup-date '+tone(state),'آخرین بررسی: '+word(state)+(attempt?' · '+when(attempt):'')))}cards.append(card)
+    const bars=el('div','copy-dots');bars.setAttribute('aria-hidden','true');for(let j=0;j<retention[kind];j++)bars.append(el('i',known&&j<z.copies?'on':''));card.append(bars,el('div','backup-date',known&&z.latest?'آخرین ایجاد: '+when(z.latest)+' · '+ago(Math.max(0,t-z.latest))+' قبل':'زمان ایجاد: نامشخص'));if(kind==='tasks'||kind==='runtime'||kind==='hermes'){const state=kind==='tasks'?s.queue_backup:s.profile_backup,attempt=kind==='tasks'?m.queue_attempt_at:m.profile_attempt_at;card.append(el('div','backup-date '+tone(state),'آخرین بررسی: '+word(state)+(attempt?' · '+when(attempt):'')))}cards.append(card)
   }
   for(const [name,metric,st] of [['ram',m.memory,s.memory],['disk',m.disk,s.disk]]){const valid=metric&&Number.isFinite(metric.total)&&metric.total>0&&Number.isFinite(metric.available);const pct=valid?(metric.total-metric.available)/metric.total*100:null;set(name+'Value',valid?bytes(metric.available):'—');set(name+'Info',valid?'در دسترس از '+bytes(metric.total):'آمار عددی هنوز دریافت نشده');badge(name+'Badge',st);bar(name+'Bar',pct,pct>=90?'bad':pct>=75?'warn':'good')}
   const count=m.providers||(c?.fresh?c.omni?.providers:null);if(count){set('healthyCount',num(count.healthy));set('degradedCount',num(count.degraded));set('downCount',num(count.down));badge('modelBadge',count.total===0?'unknown':count.down===count.total?'down':count.healthy===count.total?'ok':'degraded');set('modelInfo',num(count.total)+' ارائه‌دهنده · '+(m.providers?'گزارش داخلی':'آخرین بررسی HTTP')+'؛ بدون آزمون استنتاج')}else{for(const id of ['healthyCount','degradedCount','downCount'])set(id,'—');badge('modelBadge',s.providers);set('modelInfo','شمارش در دسترس نیست؛ سلامت مدل از طریق استنتاج بررسی نشده.')}
@@ -444,7 +444,23 @@ async function frontDoor(req,env){
   if(upstream.status===401||upstream.status===403){
     try{await noteFailure(env,ip)}catch{}
   }
-  return upstream;
+  if(upstream.status===101)return upstream;
+  const stable=new URL(req.url),out=new Headers(upstream.headers);
+  const location=out.get('location');
+  if(location){try{const to=new URL(location,target);if(to.origin===base.origin&&/^https?:\/\//i.test(location)){
+    to.protocol=stable.protocol;to.host=stable.host;out.set('location',to.toString());
+  }}catch{}}
+  if(typeof out.getSetCookie==='function'||typeof out.getAll==='function'){
+    const cookies=typeof out.getSetCookie==='function'?out.getSetCookie():out.getAll('Set-Cookie');
+    if(cookies.length){
+      out.delete('set-cookie');
+      for(const cookie of cookies){
+        const corrected=cookie.replace(/;\s*Domain=([^;]+)/ig,(whole,domain)=>domain.trim().replace(/^\./,'').toLowerCase()===base.hostname.toLowerCase()?'':whole);
+        out.append('Set-Cookie',corrected);
+      }
+    }
+  }
+  return new Response(upstream.body,{status:upstream.status,statusText:upstream.statusText,headers:out});
 }
 
 // ---------- watchdog ----------
@@ -710,7 +726,7 @@ async function archiveWithVault(req,env,path,ctx){
 
 // R2 primary vault v2. The index and blocks live in R2; D1 is not needed to recover.
 // Legacy backup objects are never deleted or rewritten by this protocol.
-const V2 = {hermes:{retain:4,max:128*1024*1024},omni:{retain:3,max:64*1024*1024},projects:{retain:3,max:256*1024*1024},tasks:{retain:3,max:2*1024*1024}};
+const V2 = {runtime:{retain:3,max:384*1024*1024},hermes:{retain:4,max:128*1024*1024},omni:{retain:3,max:64*1024*1024},projects:{retain:3,max:256*1024*1024},tasks:{retain:3,max:2*1024*1024}};
 const V2BLOCK=4*1024*1024, V2TTL=1800, V2MAXBLOCKS=512;
 const v2hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
 const v2prefix=k=>'vault-v2/'+k+'/';
@@ -804,7 +820,7 @@ async function v2route(req,env,path){
   }
   if(!archiveAuthorized(req,env))return denied();
   if(!env.VAULT)return reply({error:'private vault not bound'},503);
-  const route=path.match(/^\/vault-v2\/(hermes|omni|projects|tasks)(?:\/(begin|commit|[a-f0-9]{64})(?:\/([a-f0-9]{64}))?)?$/);
+  const route=path.match(/^\/vault-v2\/(runtime|hermes|omni|projects|tasks)(?:\/(begin|commit|[a-f0-9]{64})(?:\/([a-f0-9]{64}))?)?$/);
   if(!route)return reply({},404);
   const [,k,action,block]=route;
   if(req.method==='GET'){
@@ -819,15 +835,24 @@ async function v2route(req,env,path){
     return new Response(object.body,{headers:{'Content-Type':'application/octet-stream','Cache-Control':'no-store','Content-Length':String(object.size)}});
   }
   const owner=await v2owner(req,env);if(!owner)return conflict();
+  if(k==='runtime'){
+    const registered=await env.DB.prepare('SELECT label FROM nodes WHERE id=1').first();
+    if(registered?.label!==owner)return conflict();
+  }
   if(!await v2quota(env,'read',1))return reply({error:'vault write metadata budget'},429);
   const {etag,index}=await v2read(env,k);
   if(req.method==='POST'&&action==='begin'){
     const item=await readJson(req,128*1024);
     if(!v2valid(k,item))return reply({error:'invalid checkpoint manifest'},400);
-    if(index.rows.some(x=>x.id===item.id))return reply({ready:true,missing:[]});
-    if(index.pending&&index.pending.expires>now()&&(index.pending.id!==item.id||index.pending.owner!==owner))return conflict();
+    const head=index.rows[0]?.id||null;
+    if(k==='runtime'&&(!owner||owner==='local'||!Object.hasOwn(item,'expectedHead')||item.expectedHead!==head))return conflict();
+    // Reusing an older content ID means a deliberate change back to that content.
+    // It must be committed as the newest head rather than silently left in history.
+    if(head===item.id)return reply({ready:true,missing:[]});
+    if(index.pending&&index.pending.expires>now()&&index.pending.owner===owner&&index.pending.id!==item.id)return conflict();
+    if(index.pending&&index.pending.expires>now()&&index.pending.owner!==owner&&k!=='runtime')return conflict();
     if(index.pending?.id===item.id&&JSON.stringify(index.pending.blocks)!==JSON.stringify(item.blocks))return conflict();
-    const pending={id:item.id,bytes:item.bytes,blocks:item.blocks,owner,expires:now()+V2TTL};
+    const pending={id:item.id,bytes:item.bytes,blocks:item.blocks,owner,base:head,expires:now()+V2TTL};
     const proposed={...index,pending};
     if(!await v2quota(env,'write',8)||!await v2quota(env,'read',new Set(item.blocks.map(b=>b.id)).size))return reply({error:'vault stage budget'},429);
     if(!await v2write(env,k,etag,proposed))return conflict();
@@ -860,19 +885,20 @@ async function v2route(req,env,path){
   if(req.method==='POST'&&action==='commit'){
     const body=await readJson(req);
     if(!v2hex(body?.id))return reply({},400);
-    if(index.rows.some(x=>x.id===body.id))return reply({ok:true,id:body.id});
+    if(index.rows[0]?.id===body.id)return reply({ok:true,id:body.id});
     const p=index.pending;
     if(!p||p.id!==body.id||p.owner!==owner||p.expires<=now())return conflict();
+    if(k==='runtime'&&p.base!==(index.rows[0]?.id||null))return conflict();
     if(!await v2quota(env,'write',1)||!await v2quota(env,'read',new Set(p.blocks.map(b=>b.id)).size))return reply({error:'vault commit budget'},429);
     for(const b of new Map(p.blocks.map(b=>[b.id,b])).values()){
       const obj=await env.VAULT.head(v2block(k,b.id));
       if(!obj||obj.size!==b.bytes+32||obj.customMetadata?.id!==b.id)return reply({error:'incomplete checkpoint'},409);
     }
     const row={id:p.id,bytes:p.bytes,blocks:p.blocks,created:Math.max(now(),(index.rows[0]?.created||0)+1),backend:'r2-v2'};
-    if(!await v2write(env,k,etag,{version:2,rows:[row,...index.rows].slice(0,V2[k].retain),pending:null}))return conflict();
+    if(!await v2write(env,k,etag,{version:2,rows:[row,...index.rows.filter(x=>x.id!==row.id)].slice(0,V2[k].retain),pending:null}))return conflict();
     // D1 is a disposable operational summary, not the authoritative index.
     try{
-      const meta=v2summary({rows:[row,...index.rows].slice(0,V2[k].retain),pending:null});
+      const meta=v2summary({rows:[row,...index.rows.filter(x=>x.id!==row.id)].slice(0,V2[k].retain),pending:null});
       await env.DB.prepare('INSERT INTO control(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind('v2:health:'+k,JSON.stringify(meta)).run();
     }catch{}
     return reply({ok:true,id:p.id});

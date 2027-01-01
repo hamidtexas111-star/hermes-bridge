@@ -6,7 +6,7 @@ import {readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 const MAGIC=Buffer.from('HBR1'), MIN=512*1024, MAX=4*1024*1024, mask=(1<<21)-1;
 const hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
-const limits={hermes:128*1024*1024,omni:64*1024*1024,projects:256*1024*1024,tasks:2*1024*1024};
+const limits={runtime:384*1024*1024,hermes:128*1024*1024,omni:64*1024*1024,projects:256*1024*1024,tasks:2*1024*1024};
 const gear=Array.from({length:256},(_,i)=>createHash('sha256').update('HBR2-gear-'+i).digest().readUInt32LE(0));
 export const sha=b=>createHash('sha256').update(b).digest('hex');
 const mac=(key,kind,type,bytes)=>createHmac('sha256',key).update('HBR2:'+kind+':'+type+'\0').update(bytes).digest('hex');
@@ -75,9 +75,10 @@ export function v2client(origin,token,key,kind,transport=fetch,receiptDir){
     if(receiptPath){const path=receiptPath+'.'+randomBytes(8).toString('hex')+'.tmp',data=JSON.stringify(next);
       try{writeFileSync(path,JSON.stringify({data,mac:receiptMAC(data)}),{flag:'wx',mode:0o600});renameSync(path,receiptPath);}catch{}finally{rmSync(path,{force:true});}}
   };
-  async function save(plain){
+  async function save(plain,options={}){
     if(!Buffer.isBuffer(plain)||plain.length<1||plain.length>limits[kind])throw Error('archive exceeds vault limit');
-    const id=idOf(plain),prior=await list('verify'),existing=prior.find(x=>x.id===id);
+    const id=idOf(plain),prior=await list('verify'),existing=prior[0]?.id===id?prior[0]:null;
+    if(kind==='runtime'&&(!Object.hasOwn(options,'expectedHead')||options.expectedHead!==(prior[0]?.id||null)))throw Error('runtime head conflict');
     const verified=new Map(),committed=new Set(prior.flatMap(r=>r.blocks.map(b=>b.id)));
     async function verifyExisting(row,rows){
       let checked=0;
@@ -92,7 +93,7 @@ export function v2client(origin,token,key,kind,transport=fetch,receiptDir){
     if(existing)return verifyExisting(existing,prior);
     const data=splitContent(plain),blocks=data.map(b=>({id:blockOf(b),bytes:b.length})),row={id,bytes:plain.length,blocks};
     if(!valid(row))throw Error('checkpoint limits');
-    const begun=await(await send('/begin','POST',JSON.stringify(row),{'Content-Type':'application/json'},'verify')).json();
+    const begun=await(await send('/begin','POST',JSON.stringify({...row,...(kind==='runtime'?{expectedHead:options.expectedHead}:{})}),{'Content-Type':'application/json'},'verify')).json();
     if(begun.ready){const rows=await list('verify'),old=rows.find(x=>x.id===id);if(!old)throw Error('checkpoint not visible');return verifyExisting(old,rows);}
     if(!Array.isArray(begun.missing))throw Error('stage invalid');
     const missing=new Set(begun.missing),seen=new Set();let uploaded=0,checked=0;
@@ -106,7 +107,7 @@ export function v2client(origin,token,key,kind,transport=fetch,receiptDir){
     }
     const result=await(await send('/commit','POST',JSON.stringify({id}),{'Content-Type':'application/json'},'verify')).json();
     const rows=await list('verify');
-    if(result.id!==id||!rows.some(x=>x.id===id))throw Error('checkpoint not committed');
+    if(result.id!==id||rows[0]?.id!==id)throw Error('checkpoint not committed');
     await record(rows,verified);
     return {id,uploaded,reused:seen.size-uploaded,checked};
   }
