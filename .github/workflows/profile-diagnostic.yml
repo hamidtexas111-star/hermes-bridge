@@ -91,6 +91,28 @@ jobs:
           unset BACKUP_TOKEN RECOVERY_KEY
           mkdir -m 700 "$temp/state"
           python3 node/durable-state.py unpack "$temp/runtime.zip" "$temp/state"
+          python3 -I - "$temp/state/profile" <<'PY'
+          import pathlib, re, sys, collections
+          root=pathlib.Path(sys.argv[1])
+          tags=('use_session_mutation_model','session.mutate','config.set','revision_conflict','stale_generation','permission_denied','session_busy','invalid_params','model_unavailable','runtime_offline','unknown_execution','model switch','model change','model assignment','Hermes is unavailable right now','Traceback','Connection refused','model_not_found')
+          homes=[root]+sorted(x for x in (root/'profiles').glob('*') if x.is_dir() and not x.is_symlink())
+          for i,home in enumerate(homes):
+              counts=collections.Counter(); files=0
+              logs=home/'logs'
+              if logs.is_dir() and not logs.is_symlink():
+                  for f in logs.iterdir():
+                      if f.is_symlink() or not f.is_file() or not (f.name.endswith('.log') or '.log.' in f.name):continue
+                      try:
+                          with f.open('rb') as inp:
+                              inp.seek(max(0,f.stat().st_size-2_000_000))
+                              lines=inp.read(2_000_000).decode(errors='replace').splitlines()[-2500:]
+                          files+=1
+                          for line in lines:
+                              for tag in tags:
+                                  if tag.lower() in line.lower():counts[tag]+=1
+                      except OSError:pass
+              print('Archived log categories',i,'files',files,'matches',dict(counts))
+          PY
           image=nousresearch/hermes-agent@sha256:9f8dd7b15c93167a77a9fc0b72eca822d1ff35c322f5cdd0381c3bb18ca3d312
           token=$(openssl rand -hex 32); echo "::add-mask::$token"
           # Never run copied tasks against the Internet. Only the test container sees the decrypted state.
@@ -129,6 +151,13 @@ jobs:
           print('Isolated gateway responds')
           status,details,_=call('/api/status')
           print('Isolated release',str(details.get('version','unknown'))[:20],str(details.get('release_date','unknown'))[:20])
+          import ast
+          find=pathlib.Path('/opt/hermes/gateway/session_busy_controls.py')
+          if find.is_file():
+              for obj in ast.walk(ast.parse(find.read_text())):
+                  if isinstance(obj,(ast.FunctionDef,ast.AsyncFunctionDef)) and obj.name=='busy_config':
+                      print('Official busy_config parameters',[a.arg for a in obj.args.args])
+          
           code,d,_=call('/api/profiles');print('isolated profiles',code)
           if code!=200:raise SystemExit('Profile API authentication failed')
           names=sorted({x.get('name') for x in d.get('profiles',[]) if isinstance(x,dict) and isinstance(x.get('name'),str)})
@@ -144,7 +173,17 @@ jobs:
               transport='loopback' if host in ('127.0.0.1','localhost','::1') else 'internal-router' if host=='omniroute' else 'other' if host else 'unset'
               web=cfg.get('webapp',{}) if isinstance(cfg,dict) else {}
               public=web.get('public_url') if isinstance(web,dict) else None
-              print(label,'config exists',bool(cfg),'router transport',transport,'model configured',bool(model.get('default') if isinstance(model,dict) else model),'public URL', 'stable' if public=='https://hermes-bridge-1518610599.designhamid53.workers.dev' else 'other' if public else 'unset')
+              def url_category(value):
+                  try:
+                      host=p.urlsplit(str(value)).hostname or ''
+                  except Exception:host=''
+                  if 'altare.global' in host:return 'legacy-altare'
+                  if host.endswith('.trycloudflare.com'):return 'temporary-tunnel'
+                  if host.endswith('.workers.dev'):return 'worker'
+                  if host in ('localhost','127.0.0.1','::1'):return 'loopback'
+                  if host=='omniroute':return 'internal-router'
+                  return 'external' if host else 'unset'
+              print(label,'provider kind', 'custom' if isinstance(model,dict) and str(model.get('provider','')).startswith('custom') else 'other','router transport',transport,'model address',url_category(url),'public URL', 'stable' if public=='https://hermes-bridge-1518610599.designhamid53.workers.dev' else url_category(public))
               q=p.urlencode({'profile':n})
               for endpoint in ('/api/model/info','/api/model/options','/api/profiles/sessions'):
                   code,res,elapsed=call(endpoint+'?'+q+('&limit=2' if endpoint.endswith('/sessions') else ''))
@@ -168,6 +207,8 @@ jobs:
                   code,res,elapsed=call('/api/model/set?'+q,payload)
                   print(label,'isolated profile model assignment',code,elapsed,'seconds')
                   if code>=400:
+                      text=str(res.get('detail','')).lower() if isinstance(res,dict) else ''
+                      print(label,'model assignment reason',[tag for tag in ('unknown provider','unsupported provider','provider','model','not found','not available','invalid','permission','credential','scope','catalog','required','validation','unavailable') if tag in text])
                       # Report only schema field names, never model IDs, raw errors, session IDs or data.
                       detail=res.get('detail') if isinstance(res,dict) else None
                       if isinstance(detail,list):
@@ -191,12 +232,14 @@ jobs:
                               msg=str(er.get('message','')).lower() if isinstance(er,dict) else ''
                               known=[v for v in ('use_session_mutation_model','invalid_params','permission_denied','session_not_found','revision_conflict','stale_generation','session_busy','unknown method','unauthorized','forbidden','profile_not_found','model_unavailable','runtime_offline') if v in msg]
                               print(label,method,'result' if 'result' in res else 'error',er.get('code') if isinstance(er,dict) else None,','.join(known) or 'unclassified')
+                              d=er.get('data') if isinstance(er,dict) else None
+                              if isinstance(d,dict):print(label,method,'invalid fields',[v for v in d.get('fields',[]) if v in ('profile','session_id','expected_generation','expected_revision','request_id','operation','payload','provider','model')])
                           r=rpc('session.resume',{'session_id':sid[0],'profile':n})
                           summarize('WS session.resume',r)
                           val=r.get('result',{})
                           def find_key(o,k):
                               if isinstance(o,dict):
-                                  if k in o and isinstance(o[k],int):return o[k]
+                                  if k in o and isinstance(o[k],(int,str)) and not isinstance(o[k],bool):return o[k]
                                   for v in o.values():
                                       f=find_key(v,k)
                                       if f is not None:return f
@@ -206,11 +249,28 @@ jobs:
                                       if f is not None:return f
                           old=rpc('config.set',{'session_id':sid[0],'profile':n,'key':'model','value':str(model['default'])+' --provider '+str(model['provider'])})
                           summarize('WS legacy model change',old)
-                          rev=find_key(val,'revision'); gen=find_key(val,'generation')
+                          info=rpc('session.info',{'session_id':sid[0]})
+                          summarize('WS session.info',info)
+                          vals=[val,info.get('result',{})]
+                          def fence_keys(o):
+                              result=[]
+                              if isinstance(o,dict):
+                                  for k,v in o.items():
+                                      if k in ('revision','generation','policy_generation','runtime_generation','session_generation','agent_generation','expected_generation','state_generation','config_generation','mutation_generation','handle','session_handle','session','runtime','policy'):
+                                          result.append((k,type(v).__name__))
+                                      if isinstance(v,(dict,list)):result.extend(fence_keys(v))
+                              elif isinstance(o,list):
+                                  for v in o:result.extend(fence_keys(v))
+                              return sorted(set(result))
+                          print(label,'fence structure',fence_keys(vals))
+                          rev=find_key(vals,'revision'); gen=None
+                          for k in ('generation','policy_generation','runtime_generation','session_generation','agent_generation','expected_generation','state_generation','config_generation','mutation_generation'):
+                              gen=find_key(vals,k)
+                              if gen is not None:break
                           print(label,'revision present',rev is not None,'generation present',gen is not None)
                           if rev is not None:
-                              params={'session_id':sid[0],'profile':n,'request_id':uuid.uuid4().hex,'expected_revision':rev,'operation':'model','payload':{'provider':model['provider'],'model':model['default']}}
-                              if gen is not None:params['expected_generation']=gen
+                              params={'session_id':sid[0],'request_id':uuid.uuid4().hex,'expected_revision':rev,'operation':'model','payload':{'provider':model['provider'],'model':model['default']}}
+                              params['expected_generation']=gen if gen is not None else 0 # only in isolated copy
                               summarize('WS fenced model change',rpc('session.mutate',params))
                   except Exception as exc:
                       print(label,'WS protocol test error',type(exc).__name__)
