@@ -1,0 +1,124 @@
+name: Verify R2 migration
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/vault-migration.yml']
+permissions:
+  contents: read
+concurrency: vault-migration
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && github.repository == 'hamidtexas111-star/hermes-bridge'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 6b5a5877f987e9d442fe6c16c5ba22ccdc97597e
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24'
+      - name: Validate latest archives, initialize empty V2 namespaces, recover and compare
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          RECOVERY_KEY: ${{ secrets.RECOVERY_KEY }}
+          BRIDGE_URL: ${{ vars.BRIDGE_URL }}
+        run: |
+          set -eu
+          node --input-type=module <<'JS'
+          import {execFileSync} from 'node:child_process';
+          import {storeClient,openArchive,hash} from './backup.mjs';
+          import {v2client} from './vault-client.mjs';
+          const origin='https://hermes-bridge-1518610599.designhamid53.workers.dev';
+          const {BACKUP_TOKEN:token,RECOVERY_KEY:hex,BRIDGE_URL:configured}=process.env;
+          if(configured?.replace(/\/$/,'')!==origin||!token||!/^([a-f0-9]{2}){32}$/i.test(hex||''))throw Error('Settings mismatch');
+          const key=Buffer.from(hex,'hex');
+          delete process.env.BACKUP_TOKEN;delete process.env.RECOVERY_KEY;
+          const legacy=storeClient(origin,token);
+          const request=async path=>{
+            const r=await fetch(origin+path,{headers:{authorization:'Bearer '+token},redirect:'error',signal:AbortSignal.timeout(60000)});
+            if(!r.ok)throw Error('Source HTTP '+r.status);return r;
+          };
+          async function getProfile(row){
+            const unit=262144, out=Buffer.alloc(row.bytes);
+            let next=0;
+            async function read(){
+              while(next<row.bytes){
+                const offset=next;next+=unit;
+                const route='/backups/'+row.id+'/'+(offset/unit);
+                const r=await request(route);
+                const buf=Buffer.from(await r.arrayBuffer());
+                if(buf.length!==Math.min(unit,row.bytes-offset))throw Error('short read');
+                buf.copy(out,offset);
+              }
+            }
+            await Promise.all(Array.from({length:5},read));
+            return out;
+          }
+          const owner=async()=> (await (await request('/state')).json()).node?.label;
+          const sourceOwner=await owner();
+          const inspect=(plain,kind)=>{
+            execFileSync('python3',['-I','-c',String.raw`
+          import sys,io,zipfile,sqlite3,tempfile,shutil,pathlib,contextlib
+          kind=sys.argv[1]
+          with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as z, tempfile.TemporaryDirectory() as d:
+              if not z.infolist() or sum(f.file_size for f in z.infolist())>1024**3: raise ValueError()
+              if z.testzip() is not None: raise ValueError()
+              dbs=0
+              for i,info in enumerate(z.infolist()):
+                  if info.is_dir(): continue
+                  with z.open(info) as inp:
+                      if inp.read(16)!=b'SQLite format 3\x00': continue
+                  p=pathlib.Path(d)/str(i)
+                  with z.open(info) as inp,p.open('xb') as out: shutil.copyfileobj(inp,out)
+                  with contextlib.closing(sqlite3.connect(p.as_uri()+'?mode=ro&immutable=1',uri=True)) as db:
+                      if db.execute('pragma quick_check').fetchone()!=('ok',): raise ValueError()
+                  dbs+=1
+              if kind=='omni' and not dbs: raise ValueError()
+          `,kind],{input:plain,stdio:['pipe','ignore','ignore'],env:{PATH:process.env.PATH},timeout:90000});
+          };
+          async function migrate(kind){
+            let phase='preflight';
+            try{
+              const latest=async()=> (kind==='hermes'?await legacy.list():await (await request('/omni-backups')).json()).sort((a,b)=>b.created-a.created)[0];
+              let source;
+              const transport=async(url,options)=>{
+                if(options.method!=='GET'){
+                  if(!source||sourceOwner!=='53120525017'||await owner()!==sourceOwner)throw Error('source changed');
+                  if(url.endsWith('/begin')||url.endsWith('/commit')){
+                    if((await latest())?.id!==source.id)throw Error('archive changed');
+                  }
+                  options.headers['X-Runner-Label']=sourceOwner;
+                }
+                return fetch(url,options);
+              };
+              const v=v2client(origin,token,key,kind,transport);
+              if(!await v.supported())throw Error('Unavailable');
+              const existing=(await v.list())[0];
+              if(existing){
+                phase='verify existing V2';inspect(await v.recover(existing),kind);
+                console.log(kind,'existing V2 restored and checked. No write.');return;
+              }
+              phase='source manifest';source=await latest();
+              if(!/^[a-f0-9]{64}$/.test(source?.id)||!Number.isSafeInteger(source.bytes)||source.bytes<33||source.bytes>67108864)throw Error();
+              phase='source read';
+              const packet=kind==='hermes'?await getProfile(source):Buffer.from(await (await request('/omni-backups/'+source.id)).arrayBuffer());
+              if(packet.length!==source.bytes||hash(packet)!==source.id)throw Error();
+              phase='authentication';const plain=openArchive(packet,key);
+              phase='ZIP and SQLite';inspect(plain,kind);
+              phase='V2 initialization';
+              if((await v.list()).length)throw Error('concurrent writer');
+              const result=await v.save(plain);
+              phase='round trip';
+              const row=(await v.list()).find(r=>r.id===result.id);
+              if(!row||!(await v.recover(row)).equals(plain))throw Error();
+              console.log(kind,'V2 authenticated restore byte-identical. ZIP and SQLite checks passed.',plain.length,'bytes.',result.uploaded,'new blocks.');
+            }catch(e){
+              const status=/^(vault returned \d+|Storage returned \d+|Source HTTP \d+|source changed|archive changed|concurrent writer)$/.test(e.message)?e.message:'failed';
+              console.error(kind,phase,status);process.exitCode=1;
+            }
+          }
+          await migrate('omni');await migrate('hermes');
+          JS
