@@ -113,6 +113,12 @@ jobs:
                       except OSError:pass
               print('Archived log categories',i,'files',files,'matches',dict(counts))
           PY
+          # Apply the already-committed address migration to the isolated restore only.
+          python3 -I - "$temp/state/profile" <<'PY'
+          import pathlib, subprocess, sys
+          code=pathlib.Path("node/run-node.sh").read_text().split("<<'PYNAMED'\n",1)[1].split("\nPYNAMED",1)[0]
+          subprocess.run([sys.executable,"-c",code,sys.argv[1],"20128","https://hermes-bridge-1518610599.designhamid53.workers.dev"],check=True)
+          PY
           image=nousresearch/hermes-agent@sha256:9f8dd7b15c93167a77a9fc0b72eca822d1ff35c322f5cdd0381c3bb18ca3d312
           token=$(openssl rand -hex 32); echo "::add-mask::$token"
           # Never run copied tasks against the Internet. Only the test container sees the decrypted state.
@@ -151,7 +157,7 @@ jobs:
           print('Isolated gateway responds')
           status,details,_=call('/api/status')
           print('Isolated release',str(details.get('version','unknown'))[:20],str(details.get('release_date','unknown'))[:20])
-          import ast
+          import ast, re
           find=pathlib.Path('/opt/hermes/gateway/session_busy_controls.py')
           if find.is_file():
               for obj in ast.walk(ast.parse(find.read_text())):
@@ -185,9 +191,11 @@ jobs:
                   return 'external' if host else 'unset'
               print(label,'provider kind', 'custom' if isinstance(model,dict) and str(model.get('provider','')).startswith('custom') else 'other','router transport',transport,'model address',url_category(url),'public URL', 'stable' if public=='https://hermes-bridge-1518610599.designhamid53.workers.dev' else url_category(public))
               q=p.urlencode({'profile':n})
+              responses={}
               for endpoint in ('/api/model/info','/api/model/options','/api/profiles/sessions'):
                   code,res,elapsed=call(endpoint+'?'+q+('&limit=2' if endpoint.endswith('/sessions') else ''))
                   print(label,endpoint,code,elapsed,'seconds')
+                  responses[endpoint]=res
               sid=None; dbpath=home/'state.db'
               if dbpath.is_file():
                   try:
@@ -203,6 +211,36 @@ jobs:
                   except Exception: print(label,'session schema check unavailable')
               # Safe mutation only here, in a throw-away offline copy: reselect the configured model.
               if sid and isinstance(model,dict) and model.get('provider') and model.get('default'):
+                  # Report field names and types, never user values.
+                  def shape(o,depth=0):
+                      if depth>2:return type(o).__name__
+                      if isinstance(o,dict):return {k:shape(v,depth+1) for k,v in o.items() if isinstance(k,str) and k in ('model','provider','default','current_model','current_provider','models','providers','options','configured','available','id','name','base_url','error','reason','data','revision','generation','execution_generation','runtime_generation','session_revision','snapshot','fences','mutation','policy','session','config','active_provider','active_model','selected_model','selected_provider')}
+                      if isinstance(o,list):return [shape(o[0],depth+1)] if o else []
+                      return type(o).__name__
+                  info_api=responses.get('/api/model/info',{})
+                  options_api=responses.get('/api/model/options',{})
+                  print(label,'model info shape',shape(info_api))
+                  print(label,'model options shape',shape(options_api))
+                  # Compare actual config provider/model identities to advertised catalog; do not expose them.
+                  def catalog_pairs(o,inherited=None):
+                      pairs=[]
+                      if isinstance(o,dict):
+                          provider=o.get('provider') or o.get('provider_id') or inherited
+                          if isinstance(provider,dict):provider=provider.get('id') or provider.get('name')
+                          if not isinstance(provider,str):provider=inherited
+                          candidate=o.get('model') or o.get('model_id') or o.get('id')
+                          if isinstance(candidate,str) and isinstance(provider,str):pairs.append((provider,candidate))
+                          for k,v in o.items():
+                              if isinstance(v,(dict,list)):pairs.extend(catalog_pairs(v,provider))
+                      elif isinstance(o,list):
+                          for v in o:pairs.extend(catalog_pairs(v,inherited))
+                      return pairs
+                  pairs=catalog_pairs(options_api)
+                  print(label,'catalog pairs',len(pairs),'configured provider present',any(a==model['provider'] for a,b in pairs),'configured model pair present',(model['provider'],model['default']) in pairs)
+                  # Retry using the server-advertised provider for exactly the same model only, on this disposable copy.
+                  advertised=list(dict.fromkeys(a for a,b in pairs if b==model['default']))
+                  snapcode,snapshot,_=call('/api/sessions/'+p.quote(str(sid[0]),safe='')+'/mutation-snapshot?'+q)
+                  print(label,'REST mutation snapshot',snapcode,shape(snapshot))
                   payload={'scope':'main','provider':model['provider'],'model':model['default']}
                   code,res,elapsed=call('/api/model/set?'+q,payload)
                   print(label,'isolated profile model assignment',code,elapsed,'seconds')
@@ -214,6 +252,11 @@ jobs:
                       if isinstance(detail,list):
                           locations=[x.get('loc',[]) for x in detail if isinstance(x,dict)]
                           print(label,'validation fields',[[v for v in loc if v in ('body','scope','provider','model','session_id','query')] for loc in locations])
+                  if code>=400 and len(advertised)==1 and advertised[0]!=model['provider']:
+                      altcode,altres,_=call('/api/model/set?'+q,{'scope':'main','provider':advertised[0],'model':model['default']})
+                      print(label,'same model advertised provider retry',altcode)
+                  else:
+                      print(label,'same model advertised provider retry skipped',len(advertised))
                   try:
                       from websockets.sync.client import connect
                       import uuid
@@ -230,7 +273,8 @@ jobs:
                           def summarize(method,res):
                               er=res.get('error',{}) if isinstance(res,dict) else {}
                               msg=str(er.get('message','')).lower() if isinstance(er,dict) else ''
-                              known=[v for v in ('use_session_mutation_model','invalid_params','permission_denied','session_not_found','revision_conflict','stale_generation','session_busy','unknown method','unauthorized','forbidden','profile_not_found','model_unavailable','runtime_offline') if v in msg]
+                              reason=(msg+' '+str(er.get('data',{})).lower()) if isinstance(er,dict) else msg
+                              known=[v for v in ('use_session_mutation_model','invalid_params','permission_denied','session_not_found','revision_conflict','stale_generation','session_busy','unknown method','unauthorized','forbidden','profile_not_found','model_unavailable','runtime_offline','runtime_coordination_required','launch_credentials_unavailable','model_resolution_failed','unknown provider','unknown_provider','provider_not_found','session_owner','not_found','session_not_attached','not attached','not loaded','no session','session_handle','profile','credential','authority','provider','model','generation','revision','unsupported','error','unavailable','failed') if v in reason]
                               print(label,method,'result' if 'result' in res else 'error',er.get('code') if isinstance(er,dict) else None,','.join(known) or 'unclassified')
                               d=er.get('data') if isinstance(er,dict) else None
                               if isinstance(d,dict):print(label,method,'invalid fields',[v for v in d.get('fields',[]) if v in ('profile','session_id','expected_generation','expected_revision','request_id','operation','payload','provider','model')])
@@ -249,14 +293,14 @@ jobs:
                                       if f is not None:return f
                           old=rpc('config.set',{'session_id':sid[0],'profile':n,'key':'model','value':str(model['default'])+' --provider '+str(model['provider'])})
                           summarize('WS legacy model change',old)
-                          info=rpc('session.info',{'session_id':sid[0]})
+                          info=rpc('session.info',{'session_id':sid[0],'profile':n})
                           summarize('WS session.info',info)
-                          vals=[val,info.get('result',{})]
+                          vals=[val,info.get('result',{}),snapshot]
                           def fence_keys(o):
                               result=[]
                               if isinstance(o,dict):
                                   for k,v in o.items():
-                                      if k in ('revision','generation','policy_generation','runtime_generation','session_generation','agent_generation','expected_generation','state_generation','config_generation','mutation_generation','handle','session_handle','session','runtime','policy'):
+                                      if ('generation' in k or 'revision' in k or k in ('handle','session_handle','session','runtime','policy','fences','snapshot')) and len(k)<45 and re.fullmatch(r'[a-zA-Z_]+',k):
                                           result.append((k,type(v).__name__))
                                       if isinstance(v,(dict,list)):result.extend(fence_keys(v))
                               elif isinstance(o,list):
@@ -264,13 +308,14 @@ jobs:
                               return sorted(set(result))
                           print(label,'fence structure',fence_keys(vals))
                           rev=find_key(vals,'revision'); gen=None
-                          for k in ('generation','policy_generation','runtime_generation','session_generation','agent_generation','expected_generation','state_generation','config_generation','mutation_generation'):
+                          if rev is None:rev=find_key(vals,'session_revision')
+                          for k in ('execution_generation','generation','policy_generation','runtime_generation','session_generation','agent_generation','expected_generation','state_generation','config_generation','mutation_generation'):
                               gen=find_key(vals,k)
                               if gen is not None:break
                           print(label,'revision present',rev is not None,'generation present',gen is not None)
-                          if rev is not None:
-                              params={'session_id':sid[0],'request_id':uuid.uuid4().hex,'expected_revision':rev,'operation':'model','payload':{'provider':model['provider'],'model':model['default']}}
-                              params['expected_generation']=gen if gen is not None else 0 # only in isolated copy
+                          if rev is not None and gen is not None:
+                              params={'session_id':sid[0],'request_id':uuid.uuid4().hex,'expected_revision':rev,'operation':'model','profile':n,'payload':{'provider':(advertised[0] if len(advertised)==1 else model['provider']),'model':model['default']}}
+                              params['expected_generation']=gen
                               summarize('WS fenced model change',rpc('session.mutate',params))
                   except Exception as exc:
                       print(label,'WS protocol test error',type(exc).__name__)
