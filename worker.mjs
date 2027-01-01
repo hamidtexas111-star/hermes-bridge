@@ -1,4 +1,4 @@
-const reply = (x, status=200) => Response.json(x,{status,headers:{'Cache-Control':'no-store'}});
+const reply = (x, status=200) => Response.json(x,{status,headers:{'Cache-Control':'no-store',...([429,502,503,504].includes(status)?{'Retry-After':'5'}:{})}});
 const conflict = () => reply({error:'lost lease or duplicate step'},409);
 const denied = () => reply({error:'denied'},403);
 const now = () => Math.floor(Date.now()/1000);
@@ -320,7 +320,7 @@ const archiveAuthorized=(req,env)=>matches(req,env.BACKUP_TOKEN)&&![env.BRIDGE_K
 async function vaultPart(env,id,n){
   const item=(await mirrorRows(env)).find(x=>x.id===id);
   if(!item||!Number.isInteger(n)||n<0||n*chunkSize>=item.bytes)return reply({},404);
-  if(!await reserveVault(env,'read').catch(()=>v2quota(env,'read')))return reply({error:'mirror read budget reached'},429);
+  if(!await reserveVault(env,'read').catch(()=>v2quota(env,'restore',1)))return reply({error:'mirror read budget reached'},429);
   const offset=n*chunkSize,length=Math.min(chunkSize,item.bytes-offset);
   const object=await env.VAULT.get(vaultKey(item.slot),{range:{offset,length}});
   if(!object||object.customMetadata?.id!==id||object.size!==item.bytes)return reply({},404);
@@ -348,7 +348,7 @@ async function omniArchive(req,env,path){
   const id=route[1],existing=rows.find(x=>x.id===id);
   if(req.method==='GET'){
     if(!existing)return reply({},404);
-    if(!await reserveVault(env,'read').catch(()=>v2quota(env,'read')))return reply({error:'vault read budget reached'},429);
+    if(!await reserveVault(env,'read').catch(()=>v2quota(env,'restore',1)))return reply({error:'vault read budget reached'},429);
     const object=await env.VAULT.get(omniKey(existing.slot));
     if(!object||object.customMetadata?.id!==id||object.size!==existing.bytes)return reply({},404);
     return new Response(object.body,{headers:{'Content-Type':'application/octet-stream','Cache-Control':'no-store','Content-Length':String(existing.bytes)}});
@@ -378,17 +378,46 @@ async function omniArchive(req,env,path){
   return reply({ok:true,id,bytes});
 }
 
-async function vaultHealth(env){
-  const {mirror,omni,bytes,omniBytes,total}=await vaultBytes(env);
-  const budget=budgetOf(env);
-  const primary={};
-  try{for(const r of (await env.DB.prepare("SELECT k,v FROM control WHERE k LIKE 'v2:health:%'").all()).results)primary[r.k.slice(10)]=JSON.parse(r.v)}catch{}
-  return reply({primary_protocol:2,primary,enabled:!!env.VAULT,bucket:'hermes-bridge-vault',
+async function vaultHealth(env,authenticated=false){
+  const budget=budgetOf(env),primary={}; let referenced=0,complete=!!env.VAULT;
+  let mirror=[],omni=[],bytes=0,omniBytes=0,total=0;
+  if(authenticated){
+    if(!await v2quota(env,'restore',12))return reply({error:'health read budget'},429);
+    ({mirror,omni,bytes,omniBytes,total}=await vaultBytes(env));
+    if(env.VAULT)for(const k of Object.keys(V2)){
+      try{
+        const {index}=await v2read(env,k);
+        primary[k]=v2summary(index);
+      }catch{complete=false;primary[k]={unavailable:true};}
+    }
+  }else{
+    // Public monitoring never scans R2. Status is an explicitly cached summary.
+    const {results}=await env.DB.prepare("SELECT k,v FROM control WHERE k LIKE 'v2:health:%' OR k LIKE 'r2:slot:%' OR k LIKE 'omni:slot:%'").all();
+    for(const {k,v} of results){
+      try{const item=JSON.parse(v);if(k.startsWith('v2:health:'))primary[k.slice(10)]=item;
+        else if(k.startsWith('r2:slot:'))mirror.push(item);else omni.push(item);
+      }catch{complete=false;}
+    }
+    bytes=mirror.reduce((n,x)=>n+x.bytes,0);omniBytes=omni.reduce((n,x)=>n+x.bytes,0);total=bytes+omniBytes;
+  }
+  for(const k of Object.keys(V2)){
+    if(!primary[k]){primary[k]={unknown:true};complete=false;}
+    const used=primary[k]?.referenced_bytes;
+    if(Number.isFinite(used))referenced+=used;
+    else if(primary[k]?.logical_bytes){referenced+=primary[k].logical_bytes;complete=false;}
+  }
+  return reply({primary_protocol:2,accounting_version:3,primary,enabled:!!env.VAULT,bucket:'hermes-bridge-vault',
     copies:mirror.length,bytes,last:Math.max(0,...mirror.map(x=>x.created)),
-    omni_copies:omni.length,omni_bytes:omniBytes,total_bytes:total,
-    budget_bytes:budget,free_bytes:Math.max(0,budget-total),
+    omni_copies:omni.length,omni_bytes:omniBytes,legacy_bytes:total,v2_referenced_bytes:referenced,
+    total_bytes:total+referenced,manifest_inventory_complete:authenticated&&complete,summary_source:authenticated?'R2 manifests':'cached D1 metadata',
+    physical_inventory:'authenticated /vault-v2/health?inventory=1',
+    budget_bytes:budget,free_bytes:Math.max(0,budget-total-referenced),
     slot_cap_bytes:(vaultSlots+omniSlots)*maxArchive,cap_bytes:(vaultSlots+omniSlots)*maxArchive,
-    monthly_write_cap:vaultWriteLimit,monthly_read_cap:vaultReadLimit});
+    monthly_write_cap:vaultWriteLimit,monthly_read_cap:vaultReadLimit,v2_operation_budget:V2BUDGET});
+}
+function v2summary(index){
+  const blocks=new Map([...index.rows,...(index.pending?[index.pending]:[])].flatMap(row=>row.blocks.map(b=>[b.id,b.bytes+32])));
+  return {copies:index.rows.length,latest:index.rows[0]?.created||0,logical_bytes:index.rows.reduce((a,b)=>a+b.bytes,0),referenced_bytes:[...blocks.values()].reduce((a,b)=>a+b,0),pending:!!index.pending};
 }
 async function archiveWithVault(req,env,path,ctx){
   const part=path.match(/^\/backups\/([0-9a-f]{64})\/(0|[1-9][0-9]{0,2})$/);
@@ -450,22 +479,33 @@ async function v2write(env,k,etag,index){
   return !!await env.VAULT.put(v2index(k),JSON.stringify(index),{
     onlyIf:etag?{etagMatches:etag}:{etagDoesNotMatch:'*'},httpMetadata:{contentType:'application/json'}});
 }
-// Reserve a conservative R2-side quota independently of D1, so recovery still
-// works when D1 has been lost. Failed reservations stop operations rather than
-// silently resetting the monthly counter.
+// Account for R2 work in the existing D1 database. No R2 write per ordinary read.
+// Emergency reads are separately bounded if D1 is unavailable, including D1 quota
+// failure. One small R2 counter per shard prevents a single hot key from blocking all reads.
+const V2BUDGET={write:180000,read:1800000,restore:200000};
+const UTCmonth=()=>new Date().toISOString().slice(0,7);
 async function v2quota(env,kind,units=1){
-  const key='vault-v2/quota/'+new Date().toISOString().slice(0,7)+'.json';
-  for(let n=0;n<3;n++){
-    const obj=await env.VAULT.get(key);
-    const q=obj?await obj.json():{read:0,write:0};
-    if(!Number.isSafeInteger(q.read)||!Number.isSafeInteger(q.write)||q.read<0||q.write<0)return false;
-    const limit=kind==='write'?20000:60000;
-    if(q[kind]+units>limit)return false;
-    q[kind]+=units;
-    if(await env.VAULT.put(key,JSON.stringify(q),{onlyIf:obj?{etagMatches:obj.etag}:{etagDoesNotMatch:'*'}}))return true;
+  if(!Number.isSafeInteger(units)||units<1||!V2BUDGET[kind])return false;
+  const month=UTCmonth(),key='v2:budget:'+month+':'+kind,limit=V2BUDGET[kind];
+  try{
+    if(units>limit)return false;
+    return !!(await env.DB.prepare("INSERT INTO control(k,v) VALUES(?,CAST(? AS TEXT)) ON CONFLICT(k) DO UPDATE SET v=CAST(CAST(v AS INTEGER)+? AS TEXT) WHERE CAST(v AS INTEGER)<=? RETURNING v").bind(key,units,units,limit-units).first());
+  }catch{
+    if(kind!=='restore')return false;
+    const shard=crypto.getRandomValues(new Uint8Array(1))[0]%16;
+    const fallback='vault-v2/emergency/'+month+'/'+shard+'.json';
+    for(let n=0;n<3;n++){
+      try{
+        const obj=await env.VAULT.get(fallback),q=obj?await obj.json():{used:0};
+        if(!Number.isSafeInteger(q.used)||q.used<0||q.used+units>1250)return false;
+        if(await env.VAULT.put(fallback,JSON.stringify({used:q.used+units}),{onlyIf:obj?{etagMatches:obj.etag}:{etagDoesNotMatch:'*'}}))return true;
+      }catch{}
+      await new Promise(resolve=>setTimeout(resolve,300*(n+1)));
+    }
+    return false;
   }
-  return false;
 }
+function v2reading(req){return req.headers.get('X-Vault-Purpose')==='verify'?'read':'restore';}
 async function v2owner(req,env){
   const label=req.headers.get('X-Runner-Label')||'';
   // This is a storage write guard, not a requirement for disaster recovery reads.
@@ -494,11 +534,15 @@ async function v2route(req,env,path){
   if(path==='/vault-v2/health'&&req.method==='GET'){
     if(!env.VAULT)return reply({enabled:false,version:2},503);
     if(!archiveAuthorized(req,env))return reply({enabled:true,version:2,primary:'R2'});
+    const inventory=new URL(req.url).searchParams.get('inventory')==='1';
+    if(!await v2quota(env,'restore',inventory?64:3)||(inventory&&!await v2quota(env,'write',16)))return reply({error:'inventory budget'},429);
     const kinds={};for(const k of Object.keys(V2)){
       const {index}=await v2read(env,k);
       kinds[k]={copies:index.rows.length,latest:index.rows[0]?.created||0,logical_bytes:index.rows.reduce((s,x)=>s+x.bytes,0),max_archive_bytes:V2[k].max};
     }
-    return reply({enabled:true,version:2,primary:'R2',kinds});
+    let physical;
+    if(inventory){let cursor,rounds=0,bytes=0,objects=0;do{const page=await env.VAULT.list({limit:1000,cursor});for(const o of page.objects){bytes+=o.size;objects++;}cursor=page.truncated?page.cursor:undefined;if(++rounds>=16&&cursor)break;}while(cursor);physical={bytes,objects,complete:!cursor};}
+    return reply({enabled:true,version:2,primary:'R2',accounting_version:3,kinds,...(physical?{physical}: {})});
   }
   if(!archiveAuthorized(req,env))return denied();
   if(!env.VAULT)return reply({error:'private vault not bound'},503);
@@ -506,7 +550,7 @@ async function v2route(req,env,path){
   if(!route)return reply({},404);
   const [,k,action,block]=route;
   if(req.method==='GET'){
-    if(!await v2quota(env,'read'))return reply({error:'vault read budget'},429);
+    if(!await v2quota(env,v2reading(req),action?2:1))return reply({error:'vault read budget'},429);
     const {index}=await v2read(env,k);
     if(!action)return reply(index.rows);
     const row=[...index.rows,...(index.pending?[index.pending]:[])].find(x=>x.id===action);
@@ -517,7 +561,7 @@ async function v2route(req,env,path){
     return new Response(object.body,{headers:{'Content-Type':'application/octet-stream','Cache-Control':'no-store','Content-Length':String(object.size)}});
   }
   const owner=await v2owner(req,env);if(!owner)return conflict();
-  if(!await v2quota(env,'write'))return reply({error:'vault write budget'},429);
+  if(!await v2quota(env,'read',1))return reply({error:'vault write metadata budget'},429);
   const {etag,index}=await v2read(env,k);
   if(req.method==='POST'&&action==='begin'){
     const item=await readJson(req,128*1024);
@@ -527,6 +571,7 @@ async function v2route(req,env,path){
     if(index.pending?.id===item.id&&JSON.stringify(index.pending.blocks)!==JSON.stringify(item.blocks))return conflict();
     const pending={id:item.id,bytes:item.bytes,blocks:item.blocks,owner,expires:now()+V2TTL};
     const proposed={...index,pending};
+    if(!await v2quota(env,'write',8)||!await v2quota(env,'read',new Set(item.blocks.map(b=>b.id)).size))return reply({error:'vault stage budget'},429);
     if(!await v2write(env,k,etag,proposed))return conflict();
     // Pending index locks this namespace during garbage collection. The fixed
     // per-archive size and retention cap bound the complete reference set.
@@ -547,8 +592,10 @@ async function v2route(req,env,path){
     const packet=new Uint8Array(size);let offset=0;
     for await(const part of req.body){if(offset+part.byteLength>size)return reply({},413);packet.set(part,offset);offset+=part.byteLength;}
     if(offset!==size||await v2digest(packet)!==hash)return reply({error:'block integrity'},400);
+    if(!await v2quota(env,'read',1))return reply({error:'vault block metadata budget'},429);
     const existing=await env.VAULT.head(v2block(k,block));
     if(existing)return existing.size===size&&existing.customMetadata?.id===block?reply({ok:true}):conflict();
+    if(!await v2quota(env,'write',1))return reply({error:'vault block budget'},429);
     const put=await env.VAULT.put(v2block(k,block),packet,{onlyIf:{etagDoesNotMatch:'*'},customMetadata:{id:block,cipher_sha256:hash}});
     return put?reply({ok:true}):conflict();
   }
@@ -558,6 +605,7 @@ async function v2route(req,env,path){
     if(index.rows.some(x=>x.id===body.id))return reply({ok:true,id:body.id});
     const p=index.pending;
     if(!p||p.id!==body.id||p.owner!==owner||p.expires<=now())return conflict();
+    if(!await v2quota(env,'write',1)||!await v2quota(env,'read',new Set(p.blocks.map(b=>b.id)).size))return reply({error:'vault commit budget'},429);
     for(const b of new Map(p.blocks.map(b=>[b.id,b])).values()){
       const obj=await env.VAULT.head(v2block(k,b.id));
       if(!obj||obj.size!==b.bytes+32||obj.customMetadata?.id!==b.id)return reply({error:'incomplete checkpoint'},409);
@@ -566,7 +614,7 @@ async function v2route(req,env,path){
     if(!await v2write(env,k,etag,{version:2,rows:[row,...index.rows].slice(0,V2[k].retain),pending:null}))return conflict();
     // D1 is a disposable operational summary, not the authoritative index.
     try{
-      const meta={copies:Math.min(index.rows.length+1,V2[k].retain),latest:row.created,logical_bytes:[row,...index.rows].slice(0,V2[k].retain).reduce((n,x)=>n+x.bytes,0)};
+      const meta=v2summary({rows:[row,...index.rows].slice(0,V2[k].retain),pending:null});
       await env.DB.prepare('INSERT INTO control(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').bind('v2:health:'+k,JSON.stringify(meta)).run();
     }catch{}
     return reply({ok:true,id:p.id});
@@ -574,18 +622,51 @@ async function v2route(req,env,path){
   return reply({},405);
 }
 
+// Durable, explicitly defined task steps stored in the existing D1 queue.
+// No dispatch, timer or additional hosted process is required by this protocol.
+const PLAN_PREFIX='@hermes-steps-v2\n';
+function taskPlan(steps){
+  if(!Array.isArray(steps)||!steps.length||steps.length>5)return null;
+  const normalized=steps.map(s=>typeof s==='string'?{prompt:s.trim(),replaySafe:false}:{prompt:typeof s?.prompt==='string'?s.prompt.trim():'',replaySafe:s?.replaySafe===true});
+  if(normalized.some(s=>!s.prompt||s.prompt.length>1200))return null;
+  return normalized;
+}
+const encodePlan=steps=>PLAN_PREFIX+JSON.stringify(steps);
+function decodePlan(prompt){try{return prompt.startsWith(PLAN_PREFIX)?taskPlan(JSON.parse(prompt.slice(PLAN_PREFIX.length))):null}catch{return null}}
+function taskProgress(row){
+  try{const p=JSON.parse(row.progress||'{"results":[],"inflight":false}');
+    if(!Array.isArray(p.results)||p.results.length!==row.step||p.results.some(x=>typeof x!=='string')||typeof p.inflight!=='boolean')return null;
+    return p;
+  }catch{return null;}
+}
+function trimResult(value,limit=1800){
+  if(typeof value!=='string'||!value.trim())return null;
+  let result=value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'').trim().slice(0,limit);
+  while(JSON.stringify(result).length>2000)result=result.slice(0,Math.floor(result.length*.9));
+  return result||null;
+}
+function taskAnswer(results){return results.map((r,i)=>'['+(i+1)+'] '+r).join('\n\n').slice(0,10500);}
 async function handle(req,env,ctx){
   const path = new URL(req.url).pathname;
   const sql=(s,...args)=>env.DB.prepare(s).bind(...args);
   if(path.startsWith('/vault-v2/'))return v2route(req,env,path);
-  if(path==='/r2-health'&&req.method==='GET')return vaultHealth(env);
+  if(path==='/r2-health'&&req.method==='GET')return vaultHealth(env,archiveAuthorized(req,env));
+  if(path==='/system-health'&&req.method==='GET'){
+    const state=await sql('SELECT heartbeat,omni_url FROM nodes WHERE id=1').first();
+    const vault=await (await vaultHealth(env)).json();
+    const authorized=matches(req,env.BRIDGE_KEY);
+    const {results}=authorized?await sql('SELECT state,COUNT(*) AS count FROM jobs GROUP BY state').all():{results:[]};
+    return reply({continuity_version:3,hermes:state?{fresh:now()-state.heartbeat<nodeStale,age:now()-state.heartbeat}:null,
+      omni_configured:!!state?.omni_url,storage:vault,
+      ...(authorized?{queue:Object.fromEntries(results.map(x=>[x.state,x.count]))}:{})});
+  }
   if(path==='/r2-sync'&&req.method==='POST'){
     // Owner-triggered catch-up: mirror the newest durable archive into R2 right away
     // instead of waiting for the next cron tick.
     if(!archiveAuthorized(req,env))return denied();
     if(!env.VAULT)return reply({error:'private vault not bound'},503);
     await mirrorLatest(env).catch(()=>console.warn('R2 sync failed'));
-    return vaultHealth(env);
+    return vaultHealth(env,true);
   }
   if(path==='/omni-backups'||path.startsWith('/omni-backups/'))return omniArchive(req,env,path);
   if(path==='/backups'||path.startsWith('/backups/'))return archiveWithVault(req,env,path,ctx);
@@ -614,14 +695,19 @@ async function handle(req,env,ctx){
     if(!Number.isSafeInteger(b.update_id)||m?.chat?.type!=='private'||String(m.from?.id)!==env.OWNER_ID||
        String(m.chat.id)!==env.OWNER_ID||typeof m.text!=='string'||!m.text.trim()||m.text.length>8192)return reply({ignored:true});
     // Keep an absolute queue limit, including retained and uncertain deliveries.
+    let prompt=m.text;
+    if(prompt.startsWith('/steps\n')){
+      const stages=taskPlan(prompt.slice(7).split('\n').filter(l=>l.trim()).map(l=>({prompt:l.replace(/^retry:\s*/i,''),replaySafe:/^retry:/i.test(l)})));
+      if(!stages)return reply({error:'use 1-5 nonempty steps (max 1200 characters each)'},400);prompt=encodePlan(stages);
+    }
     const queued=await sql(`INSERT OR IGNORE INTO jobs(id,prompt)
-      SELECT ?,? WHERE (SELECT COUNT(*) FROM jobs)<1000 RETURNING id`,b.update_id,m.text).first();
+      SELECT ?,? WHERE (SELECT COUNT(*) FROM jobs)<1000 RETURNING id`,b.update_id,prompt).first();
     if(!queued&&!await sql('SELECT id FROM jobs WHERE id=?',b.update_id).first()){
       return reply({error:'queue full'},503);
     }
     return reply({ok:true});
   }
-  if(['/status','/claim','/renew','/checkpoint','/finish'].includes(path)){
+  if(['/status','/claim','/renew','/checkpoint','/finish','/task-submit','/task-status','/task-resume','/stage-start','/stage-done','/stage-fail'].includes(path)){
     if(req.method!=='POST')return reply({},405);
     if(!matches(req,env.BRIDGE_KEY))return denied();
     if(Number(req.headers.get('content-length'))>65536)return reply({},413);
@@ -641,17 +727,80 @@ async function handle(req,env,ctx){
     if(path==='/status'){
       return reply((await env.DB.prepare('SELECT state, COUNT(*) AS count FROM jobs GROUP BY state').all()).results);
     }
+    if(path==='/task-submit'){
+      const steps=taskPlan(b.steps);
+      if(!steps||typeof b.requestId!=='string'||!/^[A-Za-z0-9_-]{16,96}$/.test(b.requestId))return reply({},400);
+      const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(b.requestId)));
+      let numeric=0;for(let i=0;i<6;i++)numeric=numeric*256+digest[i];
+      const id=-(numeric+1),prompt=encodePlan(steps),progress=JSON.stringify({results:[],inflight:false,requestId:b.requestId});
+      await sql("INSERT OR IGNORE INTO jobs(id,prompt,progress) SELECT ?,?,? WHERE (SELECT COUNT(*) FROM jobs)<1000",id,prompt,progress).run();
+      const row=await sql('SELECT id,prompt,progress,state FROM jobs WHERE id=?',id).first();
+      if(!row)return reply({error:'queue full'},503);
+      if(row.prompt!==prompt||JSON.parse(row.progress||'{}').requestId!==b.requestId)return conflict();
+      return reply({id,state:row.state});
+    }
+    if(path==='/task-status'||path==='/task-resume'){
+      if(!Number.isSafeInteger(b.id))return reply({},400);
+      const row=await sql('SELECT id,prompt,state,step,progress,attempt,changed,until_ts,answer FROM jobs WHERE id=?',b.id).first();
+      if(!row)return reply({},404);
+      const plan=decodePlan(row.prompt),progress=taskProgress(row);
+      if(!plan||!progress)return reply({},404);
+      if(path==='/task-status')return reply({id:row.id,state:row.state,completed:row.step,total:plan.length,results:progress.results,attempt:row.attempt,until:row.until_ts,answer:row.answer});
+      // Only a human-confirmed replay of an unfinished step, never of an uncertain
+      // external delivery or a step already recorded as completed.
+      if(b.confirmReplay!==true||!['verify','blocked'].includes(row.state)||row.step>=plan.length)return conflict();
+      const restarted=await sql("UPDATE jobs SET state='queued',token=NULL,until_ts=0,attempt=0,progress=?,changed=unixepoch() WHERE id=? AND state=? AND step=? AND changed=? RETURNING id",JSON.stringify({...progress,inflight:false}),row.id,row.state,row.step,row.changed).first();
+      return restarted?reply({id:row.id,state:'queued'}):conflict();
+    }
     if(path==='/claim'){
       await cleanup(env);
+      const supportsPlan=b.protocol===2?1:0;
       const row=await sql(`UPDATE jobs SET state='active',token=?,attempt=attempt+1,until_ts=unixepoch()+120,changed=unixepoch()
-        WHERE id=(SELECT id FROM jobs WHERE state='queued' OR (state='active' AND until_ts<=unixepoch() AND attempt<3) ORDER BY id LIMIT 1)
+        WHERE id=(SELECT id FROM jobs WHERE ((state='queued' AND until_ts<=unixepoch()) OR (state='active' AND until_ts<=unixepoch() AND attempt<3))
+          AND (?=1 OR substr(prompt,1,?)<>?) ORDER BY id LIMIT 1)
         AND NOT EXISTS(SELECT 1 FROM jobs WHERE (state='active' AND until_ts>unixepoch()) OR state='sending')
-        RETURNING id,prompt,token,progress,step,attempt`,crypto.randomUUID()).first();
+        RETURNING id,prompt,token,progress,step,attempt`,crypto.randomUUID(),supportsPlan,PLAN_PREFIX.length,PLAN_PREFIX).first();
       return reply({job:row});
     }
     if(!Number.isSafeInteger(b.id)||typeof b.token!=='string')return reply({},400);
     const guard=" WHERE id=? AND token=? AND state='active' AND until_ts>unixepoch() RETURNING id";
     const update=(s,...v)=>sql(s+guard,...v,b.id,b.token).first();
+    if(['/stage-start','/stage-done','/stage-fail','/checkpoint','/finish'].includes(path)){
+      const row=await sql("SELECT * FROM jobs WHERE id=? AND token=? AND state='active' AND until_ts>unixepoch()",b.id,b.token).first();
+      if(!row)return conflict();
+      const plan=decodePlan(row.prompt);
+      if(plan){
+        const p=taskProgress(row);
+        if(!p)return conflict();
+        if(path==='/checkpoint')return conflict();
+        if(path==='/finish'){
+          if(row.step!==plan.length||p.inflight)return conflict();
+          b.answer=taskAnswer(p.results);
+        }else{
+          if(b.step!==row.step||row.step>=plan.length)return conflict();
+          if(path==='/stage-start'){
+            if(p.inflight&&!plan[row.step].replaySafe)return conflict();
+            const r=await sql("UPDATE jobs SET progress=?,changed=unixepoch() WHERE id=? AND token=? AND state='active' AND until_ts>unixepoch() AND step=? AND COALESCE(progress,'')=? RETURNING id",JSON.stringify({...p,inflight:true}),row.id,row.token,row.step,row.progress||'').first();
+            return r?reply({ok:true}):conflict();
+          }
+          if(!p.inflight)return conflict();
+          if(path==='/stage-fail'){
+            const safe=plan[row.step].replaySafe&&row.attempt<3,delay=Math.min(300,15*2**Math.max(0,row.attempt-1));
+            const state=safe?'queued':'verify';
+            const r=await sql("UPDATE jobs SET state=?,token=NULL,until_ts=?,changed=unixepoch(),progress=? WHERE id=? AND token=? AND state='active' AND until_ts>unixepoch() AND step=? AND progress=? RETURNING id",state,safe?now()+delay:0,JSON.stringify({...p,inflight:!safe}),row.id,row.token,row.step,row.progress).first();
+            return r?reply({state,retryAfter:safe?delay:0}):conflict();
+          }
+          if(path==='/stage-done'){
+            const result=trimResult(b.result);
+            if(!result)return reply({},400);
+            const results=[...p.results,result],complete=results.length===plan.length;
+            const r=await sql("UPDATE jobs SET step=step+1,progress=?,state=?,token=?,until_ts=?,attempt=0,changed=unixepoch() WHERE id=? AND token=? AND state='active' AND until_ts>unixepoch() AND step=? AND progress=? RETURNING id",JSON.stringify({...p,results,inflight:false}),complete?'active':'queued',complete?row.token:null,complete?now()+120:0,row.id,row.token,row.step,row.progress).first();
+            return r?reply({ok:true,complete,...(complete?{answer:taskAnswer(results)}:{})}):conflict();
+          }
+          return reply({},400);
+        }
+      }else if(path.startsWith('/stage-'))return conflict();
+    }
     if(path==='/renew'){
       return await update('UPDATE jobs SET until_ts=unixepoch()+120')?reply({ok:true}):conflict();
     }
@@ -667,7 +816,7 @@ async function handle(req,env,ctx){
       if(!await update("UPDATE jobs SET state='sending',answer=?,changed=unixepoch()",b.answer))return conflict();
       // Never auto-replay a send whose outcome is unknown.
       let delivered=false;
-      if(!env.BOT_TOKEN||!env.OWNER_ID){
+      if(b.id<0||!env.BOT_TOKEN||!env.OWNER_ID){
         await sql("UPDATE jobs SET state='done',token=NULL,changed=unixepoch() WHERE id=? AND token=? AND state='sending'",b.id,b.token).run();
         return reply({state:'done',delivery:'local-only'});
       }
@@ -706,9 +855,12 @@ function chunks(text,limit=3900){
 }
 async function cleanup(env){
   await env.DB.batch([
+    env.DB.prepare(`UPDATE jobs SET state='verify',token=NULL,changed=unixepoch() WHERE state='active' AND until_ts<=unixepoch()
+      AND substr(prompt,1,?)=? AND CASE WHEN json_valid(progress) AND json_valid(substr(prompt,?)) THEN
+      json_extract(progress,'$.inflight')=1 AND COALESCE(json_extract(substr(prompt,?), '$['||step||'].replaySafe'),0)<>1 ELSE 0 END`).bind(PLAN_PREFIX.length,PLAN_PREFIX,PLAN_PREFIX.length+1,PLAN_PREFIX.length+1),
     env.DB.prepare("UPDATE jobs SET state='verify',token=NULL WHERE state='sending' AND changed<unixepoch()-120"),
     env.DB.prepare("UPDATE jobs SET state='blocked',token=NULL WHERE state='active' AND until_ts<=unixepoch() AND attempt>=3"),
-    env.DB.prepare("DELETE FROM jobs WHERE state='done' AND changed<unixepoch()-604800"),
+    env.DB.prepare("DELETE FROM jobs WHERE state='done' AND changed<unixepoch()-CASE WHEN id<0 THEN 2592000 ELSE 604800 END"),
     env.DB.prepare('DELETE FROM auth_fails WHERE minute<unixepoch()/60-60')
   ]);
 }
