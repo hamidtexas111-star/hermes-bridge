@@ -82,7 +82,7 @@ jobs:
           finally:
               proxy.terminate();proxy.wait(timeout=5);upstream.shutdown()
           PY
-      - run: node --test vault-v2.test.mjs
+      - run: node --test vault-v2.test.mjs runtime-state.test.mjs
       - run: node deploy.mjs --dry-run
       - name: Show deployment targets
         run: |
