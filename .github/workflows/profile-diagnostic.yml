@@ -354,6 +354,30 @@ jobs:
                               params={'session_id':sid[0],'request_id':uuid.uuid4().hex,'expected_revision':rev,'operation':'model','profile':n,'payload':{'provider':(advertised[0] if len(advertised)==1 else model['provider']),'model':model['default']}}
                               params['expected_generation']=gen
                               summarize('WS fenced model change',rpc('session.mutate',params))
+                              # Actual alternate model test: use ONLY a router already registered
+                              # in this same profile, without sending an inference request.
+                              routes=[(slug,v) for slug,v in providers.items() if isinstance(slug,str) and slug.lower() in ('omni','omniroute') and isinstance(v,dict)] if isinstance(providers,dict) else []
+                              print(label,'own OmniRoute registered',len(routes))
+                              if len(routes)==1:
+                                  slug,route=routes[0]
+                                  address=route.get('base_url','')
+                                  print(label,'own OmniRoute address',url_category(address),'key reference available',pointer_available(home,route))
+                                  candidate=route.get('default_model') or route.get('model')
+                                  if isinstance(candidate,dict):candidate=candidate.get('id') or candidate.get('name')
+                                  if not isinstance(candidate,str) or not candidate:
+                                      mlist=route.get('models',[])
+                                      if isinstance(mlist,list) and mlist:
+                                          m=mlist[0];candidate=m if isinstance(m,str) else m.get('id') or m.get('name') if isinstance(m,dict) else None
+                                      elif isinstance(mlist,dict) and mlist:candidate=next(iter(mlist))
+                                  if isinstance(candidate,str) and candidate:
+                                      fresh=rpc('session.resume',{'session_id':sid[0],'profile':n,'omit_messages':True})
+                                      freshval=fresh.get('result',{})
+                                      fr=find_key(freshval,'revision');fg=find_key(freshval,'execution_generation')
+                                      if fr is not None and fg is not None:
+                                          res=rpc('session.mutate',{'session_id':sid[0],'request_id':uuid.uuid4().hex,'expected_revision':fr,'expected_generation':fg,'operation':'model','profile':n,'payload':{'provider':slug,'model':candidate}})
+                                          summarize('WS alternate OmniRoute model',res)
+                                      else:print(label,'WS alternate OmniRoute model missing fences')
+                                  else:print(label,'WS alternate OmniRoute model missing candidate')
                   except Exception as exc:
                       print(label,'WS protocol test error',type(exc).__name__)
           PY
