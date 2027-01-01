@@ -6,7 +6,7 @@ import {readFileSync,writeFileSync,renameSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 const MAGIC=Buffer.from('HBR1'), MIN=512*1024, MAX=4*1024*1024, mask=(1<<21)-1;
 const hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
-const limits={hermes:128*1024*1024,omni:64*1024*1024,projects:256*1024*1024};
+const limits={hermes:128*1024*1024,omni:64*1024*1024,projects:256*1024*1024,tasks:2*1024*1024};
 const gear=Array.from({length:256},(_,i)=>createHash('sha256').update('HBR2-gear-'+i).digest().readUInt32LE(0));
 export const sha=b=>createHash('sha256').update(b).digest('hex');
 const mac=(key,kind,type,bytes)=>createHmac('sha256',key).update('HBR2:'+kind+':'+type+'\0').update(bytes).digest('hex');

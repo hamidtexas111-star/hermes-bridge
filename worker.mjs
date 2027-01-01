@@ -120,6 +120,7 @@ async function nodeRoutes(req,env,path){
     }else{
       r=await env.DB.prepare('UPDATE nodes SET heartbeat=? WHERE id=1 AND label=?').bind(now(),label).run();
     }
+    if(r.meta.changes&&body.diagnostics)await recordDiagnostics(env,label,body.diagnostics).catch(()=>{});
     return r.meta.changes?reply({ok:true,uptime:now()}):conflict();
   }
   if(!url)return reply({error:'https url required'},400);
@@ -130,6 +131,60 @@ async function nodeRoutes(req,env,path){
       started=CASE WHEN nodes.label=excluded.label THEN nodes.started ELSE excluded.started END
     WHERE nodes.label=excluded.label OR nodes.heartbeat<=excluded.heartbeat-?`).bind(clean,now(),now(),label,omni,nodeStale).run();
   return r.meta.changes?reply({ok:true,url:clean,omni}):conflict();
+}
+// Small, owner-scoped diagnostics. No user content, credentials, URLs, or inference.
+const DIAG_FIELDS=['hermes_local','hermes_path','omni_local','omni_path','providers','disk','memory','profile_backup','queue_backup'];
+const DIAG_STATES=['ok','down','unknown','low','failed','skipped','degraded'];
+function normalizeDiagnostics(value){
+  if(!value||typeof value!=='object')return null;
+  return Object.fromEntries(DIAG_FIELDS.map(k=>[k,DIAG_STATES.includes(value[k])?value[k]:'unknown']));
+}
+async function recordDiagnostics(env,label,value){
+  const status=normalizeDiagnostics(value);
+  if(!label||!status)return;
+  const key='diagnostics:v5';
+  const before=await env.DB.prepare('SELECT v FROM control WHERE k=?').bind(key).first();
+  let previous={};try{previous=JSON.parse(before?.v||'{}')}catch{}
+  const same=previous.label===label,changes=DIAG_FIELDS.filter(k=>!same||previous.status?.[k]!==status[k]);
+  const history=Array.isArray(previous.history)?previous.history.slice(-39):[];
+  if(changes.length)history.push({at:now(),changes:Object.fromEntries(changes.map(k=>[k,status[k]]))});
+  // Compare-and-swap and confirm the registry owner in the same statement.
+  const v=JSON.stringify({label,at:now(),status,history});
+  if(before)await env.DB.prepare("UPDATE control SET v=? WHERE k=? AND v=? AND EXISTS(SELECT 1 FROM nodes WHERE id=1 AND label=?)").bind(v,key,before.v,label).run();
+  else await env.DB.prepare("INSERT OR IGNORE INTO control(k,v) SELECT ?,? WHERE EXISTS(SELECT 1 FROM nodes WHERE id=1 AND label=?)").bind(key,v,label).run();
+}
+async function diagnostics(env,node,authorized){
+  let d;try{d=JSON.parse((await env.DB.prepare("SELECT v FROM control WHERE k='diagnostics:v5'").first())?.v||'null')}catch{}
+  const fresh=!!d&&!!node&&d.label===node.label&&now()-d.at<nodeStale&&now()-node.heartbeat<nodeStale;
+  return {fresh,age:fresh?now()-d.at:null,status:fresh?normalizeDiagnostics(d.status):normalizeDiagnostics({}),...(authorized?{history:d?.history||[]}:{})};
+}
+async function quotaStatus(env){
+  const month=UTCmonth(),usage={};
+  const {results}=await env.DB.prepare("SELECT k,v FROM control WHERE k LIKE ?").bind('v2:budget:'+month+':%').all();
+  for(const [k,limit] of Object.entries(V2BUDGET)){
+    const n=Number(results.find(x=>x.k==='v2:budget:'+month+':'+k)?.v||0);
+    usage[k]={used:Number.isSafeInteger(n)&&n>=0?n:limit,limit};
+  }
+  const pause=Object.entries(usage).some(([k,x])=>k!=='restore'&&x.used>=x.limit*.8);
+  return {month,usage,pause_optional:pause,scope:'bridge R2 operation reservations only'};
+}
+async function queueSnapshot(req,env){
+  if(!archiveAuthorized(req,env))return denied();
+  const label=req.headers.get('X-Runner-Label')||'';
+  // One SQLite statement gives a consistent snapshot, including deletion and progress.
+  // Never copy lease tokens. Staging history is private and bounded.
+  const row=await env.DB.prepare(`WITH selected AS
+    (SELECT id,prompt,state,attempt,step,progress,answer,changed FROM jobs ORDER BY id),
+    sized AS (SELECT count(*) AS n,coalesce(sum(length(CAST(prompt AS BLOB))+coalesce(length(CAST(progress AS BLOB)),0)+coalesce(length(CAST(answer AS BLOB)),0)),0) AS bytes FROM selected)
+    SELECT CASE WHEN n<=1000 AND bytes<=250000 THEN
+      (SELECT json_group_array(json_object('id',id,'prompt',prompt,'state',state,'attempt',attempt,'step',step,'progress',progress,'answer',answer,'changed',changed)) FROM selected)
+    ELSE NULL END AS data FROM sized WHERE EXISTS(SELECT 1 FROM nodes WHERE id=1 AND label=? AND heartbeat>unixepoch()-?)`).bind(label,nodeStale).first();
+  if(!label||!row)return conflict();
+  if(!row.data||new TextEncoder().encode(row.data).length>2*1024*1024-32)return reply({error:'queue snapshot limit; previous copy retained'},413);
+  return reply({version:1,jobs:JSON.parse(row.data)});
+}
+function monitorPage(){
+  return new Response(`<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hermes · وضعیت سیستم</title><style>body{background:#101820;color:#e9f0f5;font:16px system-ui;margin:0}main{max-width:760px;margin:auto;padding:24px}h1{font-size:24px}section{background:#1a2834;border:1px solid #344454;border-radius:12px;padding:16px;margin:12px 0}a,button{color:#9bdbff}button{background:#203548;border:1px solid #51748e;padding:8px 15px;border-radius:8px}dl{display:grid;grid-template-columns:1fr auto;gap:10px}dd{margin:0;font-weight:bold}small{color:#b6c7d4}pre{overflow:auto;direction:ltr;white-space:pre-wrap}</style><main><h1>وضعیت Hermes و OmniRoute</h1><button id="refresh">به‌روزرسانی</button> <small id="time">در حال بررسی…</small><section><h2>سلامت سرویس‌ها</h2><dl id="health"></dl></section><section><h2>پشتیبان مستقل R2</h2><dl id="storage"></dl></section><section><h2>سهمیه‌های برنامه</h2><dl id="quota"></dl><small>فقط شمارنده‌های این برنامه؛ مصرف کل حساب در Cloudflare بررسی شود.</small></section><section><a href="/">ورود Hermes</a> · <a href="/system-health">گزارش JSON</a></section><script>const labels={hermes_local:'Hermes داخلی',hermes_path:'مسیر Hermes',omni_local:'OmniRoute داخلی',omni_path:'مسیر پنل',providers:'مدل‌ها',disk:'دیسک',memory:'حافظه',profile_backup:'پشتیبان پروفایل',queue_backup:'پشتیبان صف'};const states={ok:'سالم',down:'قطع',unknown:'نامشخص',low:'کمبود',failed:'خطا',skipped:'متوقف',degraded:'اختلال'};function fill(id,entries){const el=document.getElementById(id);el.replaceChildren();for(const [k,v] of entries){const a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=v;el.append(a,b)}}async function load(){try{const r=await fetch('/system-health',{cache:'no-store'});if(!r.ok)throw 0;const x=await r.json();fill('health',[['ثبت رانر',x.hermes?.fresh?'فعال':'قطع'],...Object.entries(x.diagnostics?.status||{}).map(([k,v])=>[labels[k]||k,states[v]||'نامشخص'])]);fill('storage',[['حجم گزارش‌شده',Math.round((x.storage?.total_bytes||0)/1048576)+' MiB'],...Object.entries(x.storage?.primary||{}).map(([k,v])=>[k,v.unknown?'نامشخص':String(v.copies||0)+' نسخه'])]);fill('quota',Object.entries(x.quota?.usage||{}).map(([k,v])=>[k,Math.round(v.used/v.limit*100)+'%']));document.getElementById('time').textContent='آخرین دریافت: '+new Date().toLocaleTimeString('fa-IR')+(x.diagnostics?.fresh?'':' · گزارش محلی هنوز دریافت نشده')}catch{document.getElementById('time').textContent='گزارش در دسترس نیست؛ دوباره تلاش کنید'}}document.getElementById('refresh').onclick=load;load()</script></main></html>`,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"}});
 }
 // ---------- front door: stable public address -> current node ----------
 async function throttled(env,ip){
@@ -452,7 +507,7 @@ async function archiveWithVault(req,env,path,ctx){
 
 // R2 primary vault v2. The index and blocks live in R2; D1 is not needed to recover.
 // Legacy backup objects are never deleted or rewritten by this protocol.
-const V2 = {hermes:{retain:4,max:128*1024*1024},omni:{retain:3,max:64*1024*1024},projects:{retain:3,max:256*1024*1024}};
+const V2 = {hermes:{retain:4,max:128*1024*1024},omni:{retain:3,max:64*1024*1024},projects:{retain:3,max:256*1024*1024},tasks:{retain:3,max:2*1024*1024}};
 const V2BLOCK=4*1024*1024, V2TTL=1800, V2MAXBLOCKS=512;
 const v2hex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
 const v2prefix=k=>'vault-v2/'+k+'/';
@@ -535,7 +590,7 @@ async function v2route(req,env,path){
     if(!env.VAULT)return reply({enabled:false,version:2},503);
     if(!archiveAuthorized(req,env))return reply({enabled:true,version:2,primary:'R2'});
     const inventory=new URL(req.url).searchParams.get('inventory')==='1';
-    if(!await v2quota(env,'restore',inventory?64:3)||(inventory&&!await v2quota(env,'write',16)))return reply({error:'inventory budget'},429);
+    if(!await v2quota(env,'restore',inventory?64:Object.keys(V2).length)||(inventory&&!await v2quota(env,'write',16)))return reply({error:'inventory budget'},429);
     const kinds={};for(const k of Object.keys(V2)){
       const {index}=await v2read(env,k);
       kinds[k]={copies:index.rows.length,latest:index.rows[0]?.created||0,logical_bytes:index.rows.reduce((s,x)=>s+x.bytes,0),max_archive_bytes:V2[k].max};
@@ -546,7 +601,7 @@ async function v2route(req,env,path){
   }
   if(!archiveAuthorized(req,env))return denied();
   if(!env.VAULT)return reply({error:'private vault not bound'},503);
-  const route=path.match(/^\/vault-v2\/(hermes|omni|projects)(?:\/(begin|commit|[a-f0-9]{64})(?:\/([a-f0-9]{64}))?)?$/);
+  const route=path.match(/^\/vault-v2\/(hermes|omni|projects|tasks)(?:\/(begin|commit|[a-f0-9]{64})(?:\/([a-f0-9]{64}))?)?$/);
   if(!route)return reply({},404);
   const [,k,action,block]=route;
   if(req.method==='GET'){
@@ -651,12 +706,15 @@ async function handle(req,env,ctx){
   const sql=(s,...args)=>env.DB.prepare(s).bind(...args);
   if(path.startsWith('/vault-v2/'))return v2route(req,env,path);
   if(path==='/r2-health'&&req.method==='GET')return vaultHealth(env,archiveAuthorized(req,env));
+  if(path==='/monitor'&&req.method==='GET')return monitorPage();
+  if(path==='/queue-snapshot'&&req.method==='GET')return queueSnapshot(req,env);
+  if(path==='/quota-status'&&req.method==='GET'){if(!archiveAuthorized(req,env))return denied();return reply(await quotaStatus(env));}
   if(path==='/system-health'&&req.method==='GET'){
-    const state=await sql('SELECT heartbeat,omni_url FROM nodes WHERE id=1').first();
+    const state=await sql('SELECT heartbeat,omni_url,label FROM nodes WHERE id=1').first();
     const vault=await (await vaultHealth(env)).json();
     const authorized=matches(req,env.BRIDGE_KEY);
     const {results}=authorized?await sql('SELECT state,COUNT(*) AS count FROM jobs GROUP BY state').all():{results:[]};
-    return reply({continuity_version:3,routing_revision:4,health_scope:"registration (not a live origin probe)",hermes:state?{fresh:now()-state.heartbeat<nodeStale,age:now()-state.heartbeat}:null,
+    return reply({continuity_version:3,routing_revision:5,health_scope:"registration and last owner-reported probes",diagnostics:await diagnostics(env,state,authorized),quota:await quotaStatus(env),hermes:state?{fresh:now()-state.heartbeat<nodeStale,age:now()-state.heartbeat}:null,
       omni_configured:!!state?.omni_url,storage:vault,
       ...(authorized?{queue:Object.fromEntries(results.map(x=>[x.state,x.count]))}:{})});
   }

@@ -420,3 +420,65 @@ test('a transient route failure preserves the owner and recovers without registr
   const second=await mf.dispatchFetch('https://bridge.test/api/status');
   assert.equal(second.status,200);assert.equal(await second.text(),'back');
 });
+
+test('v5 diagnostics only accept owner, redact and retain transitions',async()=>{
+  const label='v5-test-owner';
+  await postNode('node/register',{url:'https://demo-words.trycloudflare.com',label});
+  let a=await postNode('node/heartbeat',{label,diagnostics:{hermes_local:'ok',omni_local:'down',providers:'private-value',secret:'private-value'}});
+  assert.equal(a.code,200);
+  assert.equal((await postNode('node/heartbeat',{label:'other',diagnostics:{hermes_local:'down'}})).code,409);
+  let r=await mf.dispatchFetch('https://bridge.test/system-health');
+  let h=await r.json();
+  assert.equal(h.routing_revision,5);
+  assert.equal(h.diagnostics.status.hermes_local,'ok');
+  assert.equal(h.diagnostics.status.omni_local,'down');
+  assert.equal(h.diagnostics.status.providers,'unknown');
+  assert.equal(h.diagnostics.history,undefined);
+  assert.ok(!JSON.stringify(h).includes('private-value'));
+  await postNode('node/heartbeat',{label,diagnostics:{hermes_local:'ok',omni_local:'down'}});
+  await postNode('node/heartbeat',{label,diagnostics:{hermes_local:'ok',omni_local:'ok'}});
+  r=await mf.dispatchFetch('https://bridge.test/system-health',{headers:{authorization:'Bearer '+KEY}});
+  h=await r.json();
+  assert.equal(h.diagnostics.history.at(-1).changes.omni_local,'ok');
+  await db.prepare('UPDATE nodes SET heartbeat=0').run();
+  h=await (await mf.dispatchFetch('https://bridge.test/system-health')).json();
+  assert.equal(h.diagnostics.fresh,false);
+  assert.equal(h.diagnostics.status.hermes_local,'unknown');
+});
+test('v5 queue snapshot private, consistent and never includes a lease token',async()=>{
+  const label='queue-owner';
+  await postNode('node/register',{url:'https://demo-words.trycloudflare.com',label});
+  await push();await claim();
+  let r=await mf.dispatchFetch('https://bridge.test/queue-snapshot');
+  assert.equal(r.status,403);
+  const headers={authorization:'Bearer '+'x'.repeat(40),'X-Runner-Label':label};
+  r=await mf.dispatchFetch('https://bridge.test/queue-snapshot',{headers:{...headers,'X-Runner-Label':'other'}});
+  assert.equal(r.status,409);
+  r=await mf.dispatchFetch('https://bridge.test/queue-snapshot',{headers});
+  assert.equal(r.status,200);const doc=await r.json();
+  assert.equal(doc.jobs.length,1);assert.equal(doc.jobs[0].state,'active');
+  assert.equal(doc.jobs[0].token,undefined);
+  assert.equal(doc.jobs[0].prompt,'یک آزمایش');
+  await db.prepare("UPDATE jobs SET prompt=?").bind('a'.repeat(250001)).run();
+  assert.equal((await mf.dispatchFetch('https://bridge.test/queue-snapshot',{headers})).status,413);
+});
+test('v5 monitor page and optional quota guard',async()=>{
+  const r=await mf.dispatchFetch('https://bridge.test/monitor');
+  assert.equal(r.status,200);assert.match(await r.text(),/OmniRoute/);
+  const key='v2:budget:'+new Date().toISOString().slice(0,7)+':write';
+  await db.prepare('INSERT OR REPLACE INTO control(k,v) VALUES(?,?)').bind(key,'150000').run();
+  const h=await (await mf.dispatchFetch('https://bridge.test/system-health')).json();
+  assert.equal(h.quota.pause_optional,true);
+  await db.prepare('DELETE FROM control WHERE k=?').bind(key).run();
+});
+
+import {providerStatus,fingerprint} from './node/stability.mjs';
+test('provider telemetry is passive and validates counts',()=>{
+  assert.equal(providerStatus('{"checks":{"providers":{"total":2,"healthy":1,"degraded":1,"down":0}}}'),'degraded');
+  assert.equal(providerStatus('{"checks":{"providers":{"total":1,"healthy":0,"degraded":0,"down":1}}}'),'down');
+  assert.equal(providerStatus('{"status":"healthy"}'),'unknown');
+});
+test('profile metadata detects changed files and refuses symlinks',()=>{
+  const d=fs.mkdtempSync('/tmp/hermes-v5-fingerprint-');
+  try{fs.writeFileSync(d+'/state.db','a');const before=fingerprint(d);assert.equal(fingerprint(d),before);fs.writeFileSync(d+'/state.db','bb');assert.notEqual(fingerprint(d),before);fs.symlinkSync('/etc/passwd',d+'/link');assert.throws(()=>fingerprint(d));}finally{fs.rmSync(d,{recursive:true,force:true})}
+});

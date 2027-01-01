@@ -21,6 +21,9 @@ test('R2-primary incremental recovery, staged writes, independent namespaces and
  const omni=v2client('https://bridge.test',token,key,'omni',call);
  const data=Buffer.from('isolated router data');await omni.save(data);
  assert.deepEqual(await omni.recover((await omni.list())[0]),data);
+ const tasks=v2client('https://bridge.test',token,key,'tasks',call);
+ const queue=Buffer.from(JSON.stringify({version:1,jobs:[{id:1,prompt:'private test',state:'active'}]}));
+ await tasks.save(queue);assert.deepEqual(await tasks.recover((await tasks.list())[0]),queue);
  const projects=v2client('https://bridge.test',token,key,'projects',call);await projects.save(Buffer.from('project file'));
  assert.equal((await projects.list()).length,1);
  assert.equal((await client.list()).length,2);
@@ -33,6 +36,7 @@ test('R2-primary incremental recovery, staged writes, independent namespaces and
  await db.prepare('DROP TABLE control').run();await db.prepare('DROP TABLE nodes').run();
  assert.deepEqual(await client.recover((await client.list())[0]),changed);
  assert.deepEqual(await omni.recover((await omni.list())[0]),data);
+ assert.deepEqual(await tasks.recover((await tasks.list())[0]),queue);
  const unauthorized=await mf.dispatchFetch('https://bridge.test/vault-v2/hermes');assert.equal(unauthorized.status,403);
  }finally{await mf.dispose();}
 });
