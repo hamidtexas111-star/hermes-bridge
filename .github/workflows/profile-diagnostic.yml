@@ -1,0 +1,164 @@
+name: Hermes profile diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/profile-diagnostic.yml']
+permissions:
+  contents: read
+concurrency: profile-diagnostic
+jobs:
+  diagnose:
+    if: github.ref == 'refs/heads/main' && github.repository == 'hamidtexas111-star/hermes-bridge'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24'
+      - name: Live authenticated profile API checks (read only)
+        env:
+          PASSWORD: ${{ secrets.HERMES_WEBAPP_PASSWORD }}
+        run: |
+          python3 -I - <<'PY'
+          import urllib.request as u, urllib.error as e, urllib.parse as p, http.cookiejar, json, os, time
+          origin='https://hermes-bridge-1518610599.designhamid53.workers.dev'
+          class NoRedirect(u.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          cli=u.build_opener(u.HTTPCookieProcessor(http.cookiejar.CookieJar()),NoRedirect())
+          def req(path,body=None):
+              h={'Accept':'application/json','Origin':origin,'Referer':origin+'/'}
+              if body is not None: h['Content-Type']='application/json'
+              t=time.monotonic()
+              try:
+                  with cli.open(u.Request(origin+path,headers=h,data=None if body is None else json.dumps(body).encode()),timeout=25) as r:
+                      try: d=json.loads(r.read(4_000_000))
+                      except Exception: d={}
+                      return r.status,d,round(time.monotonic()-t,2)
+              except e.HTTPError as err: return err.code,{},round(time.monotonic()-t,2)
+              except Exception: return 0,{},round(time.monotonic()-t,2)
+          status,d,_=req('/api/status'); print('live status',status)
+          if not os.environ.get('PASSWORD'): print('No basic credential configured; live auth skipped'); raise SystemExit(0)
+          code,_,elapsed=req('/auth/password-login',{'provider':'basic','username':'admin','password':os.environ['PASSWORD']})
+          print('live login',code,elapsed,'seconds')
+          if code not in (200,201,204,302,303): raise SystemExit(0)
+          code, d,_=req('/api/auth/me'); print('live auth/me',code, 'authenticated',bool(d.get('authenticated')) if isinstance(d,dict) else False)
+          code,d,_=req('/api/profiles'); print('live profiles',code)
+          if code!=200:return_code=0; raise SystemExit(return_code)
+          rows=d.get('profiles',[]) if isinstance(d,dict) else []
+          names=sorted({x.get('name') for x in rows if isinstance(x,dict) and isinstance(x.get('name'),str)})
+          for i,name in enumerate(names):
+              label='default' if name=='default' else 'named-'+str(i)
+              q=p.urlencode({'profile':name})
+              for endpoint in ('/api/model/info','/api/model/options','/api/profiles/sessions'):
+                  code,res,elapsed=req(endpoint+'?'+q+('&limit=2' if endpoint.endswith('/sessions') else ''))
+                  print(label,endpoint,code,elapsed,'seconds')
+          code,_,elapsed=req('/api/auth/ws-ticket',{})
+          print('live WebSocket ticket',code,elapsed,'seconds')
+          PY
+      - name: Pull pinned image
+        run: docker pull --quiet nousresearch/hermes-agent@sha256:9f8dd7b15c93167a77a9fc0b72eca822d1ff35c322f5cdd0381c3bb18ca3d312
+      - name: Restore current runtime in a network-isolated test container
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          RECOVERY_KEY: ${{ secrets.RECOVERY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          temp=$(mktemp -d); export TEST_ROOT="$temp"
+          name="hermes-profile-diagnostic-${GITHUB_RUN_ID}"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true; sudo rm -rf -- "$temp"' EXIT
+          node --input-type=module <<'JS'
+          import {v2client} from './vault-client.mjs';
+          import {writeFileSync} from 'node:fs';
+          const read=(url,o)=>{if((o.method||'GET')!=='GET')throw Error('Read only');return fetch(url,o)};
+          const c=v2client('https://hermes-bridge-1518610599.designhamid53.workers.dev',process.env.BACKUP_TOKEN,Buffer.from(process.env.RECOVERY_KEY,'hex'),'runtime',read);
+          const row=(await c.list())[0];if(!row)throw Error('No active runtime');
+          const raw=await c.recover(row);writeFileSync(process.env.TEST_ROOT+'/runtime.zip',raw,{mode:0o600});
+          console.log('Latest runtime authenticated',raw.length,'bytes');
+          JS
+          unset BACKUP_TOKEN RECOVERY_KEY
+          mkdir -m 700 "$temp/state"
+          python3 node/durable-state.py unpack "$temp/runtime.zip" "$temp/state"
+          image=nousresearch/hermes-agent@sha256:9f8dd7b15c93167a77a9fc0b72eca822d1ff35c322f5cdd0381c3bb18ca3d312
+          token=$(openssl rand -hex 32); echo "::add-mask::$token"
+          # Never run copied tasks against the Internet. Only the test container sees the decrypted state.
+          docker run -d --name "$name" --network none --log-driver none \
+            -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
+            -e HERMES_HOME=/opt/data -e HOME=/opt/data/runtime-home \
+            -e XDG_DATA_HOME=/opt/data/runtime-home/.local/share -e XDG_CONFIG_HOME=/opt/data/runtime-home/.config \
+            -e XDG_CACHE_HOME=/tmp/hermes-cache -e API_SERVER_HOST=0.0.0.0 \
+            -e HERMES_DASHBOARD_SESSION_TOKEN="$token" \
+            -e HERMES_DASHBOARD_BASIC_AUTH_USERNAME=isolated-test \
+            -e HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="$(openssl rand -hex 32)" \
+            -e HERMES_DASHBOARD_BASIC_AUTH_SECRET="$(openssl rand -hex 32)" \
+            -v "$temp/state/profile:/opt/data" -v "$temp/state/workspace:/workspace" \
+            -e HERMES_PROJECT_DIR=/workspace -e TERMINAL_CWD=/workspace "$image" gateway run >/dev/null
+          docker exec -i -e TEST_TOKEN="$token" "$name" python - <<'PY'
+          import pathlib, urllib.request as u, urllib.error as e, urllib.parse as p, json, os, time, sqlite3, yaml
+          origin='http://127.0.0.1:9120';root=pathlib.Path('/opt/data'); token=os.environ['TEST_TOKEN']
+          def call(path,body=None):
+              h={'Authorization':'Bearer '+token,'Accept':'application/json'}
+              if body is not None: h['Content-Type']='application/json'
+              t=time.monotonic()
+              try:
+                  with u.urlopen(u.Request(origin+path,headers=h,data=None if body is None else json.dumps(body).encode()),timeout=18) as r:
+                      try: d=json.loads(r.read(4_000_000))
+                      except Exception:d={}
+                      return r.status,d,round(time.monotonic()-t,2)
+              except e.HTTPError as err:
+                  try:d=json.loads(err.read(5000))
+                  except Exception:d={}
+                  return err.code,d,round(time.monotonic()-t,2)
+              except Exception:return 0,{},round(time.monotonic()-t,2)
+          for _ in range(70):
+              if call('/api/status')[0]==200:break
+              time.sleep(2)
+          else: raise SystemExit('Isolated gateway not ready')
+          print('Isolated gateway responds')
+          code,d,_=call('/api/profiles');print('isolated profiles',code)
+          if code!=200:raise SystemExit('Profile API authentication failed')
+          names=sorted({x.get('name') for x in d.get('profiles',[]) if isinstance(x,dict) and isinstance(x.get('name'),str)})
+          for i,n in enumerate(names):
+              label='default' if n=='default' else 'named-'+str(i)
+              home=root if n=='default' else root/'profiles'/n
+              try: cfg=yaml.safe_load((home/'config.yaml').read_text()) or {}
+              except Exception: cfg={}
+              model=cfg.get('model',{}) if isinstance(cfg,dict) else {}
+              url=model.get('base_url','') if isinstance(model,dict) else ''
+              try: host=p.urlsplit(str(url)).hostname
+              except Exception:host=None
+              transport='loopback' if host in ('127.0.0.1','localhost','::1') else 'internal-router' if host=='omniroute' else 'other' if host else 'unset'
+              print(label,'config exists',bool(cfg),'router transport',transport,'model configured',bool(model.get('default') if isinstance(model,dict) else model))
+              q=p.urlencode({'profile':n})
+              for endpoint in ('/api/model/info','/api/model/options','/api/profiles/sessions'):
+                  code,res,elapsed=call(endpoint+'?'+q+('&limit=2' if endpoint.endswith('/sessions') else ''))
+                  print(label,endpoint,code,elapsed,'seconds')
+              sid=None; dbpath=home/'state.db'
+              if dbpath.is_file():
+                  try:
+                      with sqlite3.connect('file:'+str(dbpath)+'?mode=ro',uri=True) as db:
+                          cols={x[1] for x in db.execute('pragma table_info(sessions)')}
+                          count=db.execute('select count(*) from sessions').fetchone()[0]
+                          print(label,'session count',count,'owner stamp column','profile_name' in cols)
+                          if 'profile_name' in cols:
+                              other=db.execute('select count(*) from sessions where profile_name is not null and profile_name!=?',(n,)).fetchone()[0]
+                              null=db.execute('select count(*) from sessions where profile_name is null').fetchone()[0]
+                              print(label,'owner mismatches',other,'owner missing',null)
+                          sid=db.execute('select id from sessions order by started_at desc limit 1').fetchone()
+                  except Exception: print(label,'session schema check unavailable')
+              # Safe mutation only here, in a throw-away offline copy: reselect the configured model.
+              if sid and isinstance(model,dict) and model.get('provider') and model.get('default'):
+                  payload={'scope':'session','session_id':sid[0],'provider':model['provider'],'model':model['default']}
+                  code,res,elapsed=call('/api/model/set?'+q,payload)
+                  print(label,'isolated reselect model in existing session',code,elapsed,'seconds')
+                  if code>=400:
+                      # Report only schema field names, never model IDs, raw errors, session IDs or data.
+                      detail=res.get('detail') if isinstance(res,dict) else None
+                      if isinstance(detail,list):
+                          locations=[x.get('loc',[]) for x in detail if isinstance(x,dict)]
+                          print(label,'validation fields',[[v for v in loc if v in ('body','scope','provider','model','session_id','query')] for loc in locations])
+          PY
