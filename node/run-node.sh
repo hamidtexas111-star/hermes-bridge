@@ -400,7 +400,7 @@ path = Path(sys.argv[1])
 port = sys.argv[2]
 original = path.read_text(encoding='utf-8')
 pattern = r'(?m)^([ \t]+base_url:[ \t]*)(["\']?)http://(?:127\.0\.0\.1|localhost):[0-9]+/v1\2([ \t]*(?:#.*)?)$'
-updated = re.sub(pattern, lambda m: m[1]+m[2]+'http://omniroute:'+port+'/v1'+m[2]+m[3], original)
+updated = re.sub(pattern, lambda m: m[1]+m[2]+'http://omniroute:'+port+'/v1'+m[2]+m[3] if re.search(r':(?:20128|'+re.escape(port)+r')/v1', m[0]) else m[0], original)
 bridge = os.environ.get('BRIDGE_URL', '')
 if bridge:
     # A profile migrated from an older host still points the dashboard (and any
@@ -469,23 +469,47 @@ from pathlib import Path
 from urllib.parse import urlsplit
 root, port, bridge = Path(sys.argv[1]), sys.argv[2], sys.argv[3].rstrip('/')
 profiles = root / 'profiles'
-if not profiles.is_dir() or profiles.is_symlink():
-    raise SystemExit(0)
+homes = [root]
+if profiles.is_dir() and not profiles.is_symlink():
+    homes += sorted(p for p in profiles.iterdir() if p.is_dir() and not p.is_symlink())
 count = 0
-for child in sorted(profiles.iterdir()):
-    if not child.is_dir() or child.is_symlink():
-        continue
+for child in homes:
     path = child / 'config.yaml'
     if not path.is_file() or path.is_symlink():
         continue
     original = path.read_text(encoding='utf-8')
+    # Identify the configured model provider first. Do not change any external,
+    # non-Omni provider address, even when it also uses localhost.
     section = None
+    model_provider = None
+    keyline = re.compile(r"""^([ \t]+)(["']?)([A-Za-z0-9_-]+)\2:[ \t]*(.*)$""")
+    for line in original.splitlines():
+        top = re.match(r'^([A-Za-z_][A-Za-z0-9_]*):', line)
+        if top:
+            section = top[1]
+        elif section == 'model':
+            m = keyline.match(line)
+            if m and m[3] == 'provider':
+                model_provider = m[4].split('#',1)[0].strip().strip('"\'').lower()
+                break
+    section = None
+    provider = None
+    provider_indent = None
     lines = []
     for line in original.splitlines(keepends=True):
         top = re.match(r'^([A-Za-z_][A-Za-z0-9_]*):', line)
         if top:
             section = top[1]
-        m = re.match(r"""^([ 	]+)(public_url|base_url)(:[ 	]*)(["']?)(https?://[^"'\s#]+)\4([ 	]*(?:#.*)?)(\r?\n?)$""", line)
+            provider = None
+            provider_indent = None
+        # A providers mapping has model/provider entries one level under it.
+        km = keyline.match(line.rstrip('\r\n'))
+        if section == 'providers' and km:
+            indent = len(km[1].expandtabs(8))
+            if provider_indent is None or indent <= provider_indent:
+                provider_indent = indent
+                provider = km[3].lower()
+        m = re.match(r"""^([ \t]+)(public_url|base_url)(:[ \t]*)(["']?)(https?://[^"'\s#]+)\4([ \t]*(?:#.*)?)(\r?\n?)$""", line)
         if m:
             try:
                 addr = urlsplit(m[5])
@@ -493,8 +517,11 @@ for child in sorted(profiles.iterdir()):
                 replacement = None
                 if section == 'webapp' and m[2] == 'public_url' and (host.endswith('.go.altare.global') or host == 'go.altare.global' or host.endswith('.trycloudflare.com')):
                     replacement = bridge
-                elif section == 'model' and m[2] == 'base_url' and addr.scheme == 'http' and host in ('localhost', '127.0.0.1', '::1') and str(addr.port) in ('20128', port) and addr.path.rstrip('/') == '/v1' and not addr.query and not addr.fragment and not addr.username:
-                    replacement = 'http://omniroute:' + port + '/v1'
+                elif m[2] == 'base_url' and addr.scheme == 'http' and host in ('localhost','127.0.0.1','::1') and addr.path.rstrip('/') == '/v1' and not addr.query and not addr.fragment and not addr.username:
+                    known_router = (section == 'model' and model_provider in ('omni','omniroute')) or (section == 'providers' and provider in ('omni','omniroute') and provider_indent is not None and len(m[1].expandtabs(8)) > provider_indent)
+                    known_old_port = section == 'model' and model_provider in (None,'auto','custom','omni','omniroute') and str(addr.port) in ('20128', port)
+                    if known_router or known_old_port:
+                        replacement = 'http://omniroute:' + port + '/v1'
                 if replacement:
                     line = m[1]+m[2]+m[3]+m[4]+replacement+m[4]+m[6]+m[7]
             except ValueError:
@@ -513,7 +540,7 @@ for child in sorted(profiles.iterdir()):
         finally:
             if os.path.exists(name):
                 os.unlink(name)
-print('Named profile address migration:', count, 'updated')
+print('Profile gateway/router address migration:', count, 'updated')
 PYNAMED
 }
 merge_migrated_config "${RESTORE_ZIP:-}"

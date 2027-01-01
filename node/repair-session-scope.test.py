@@ -44,4 +44,19 @@ class ScopeTest(unittest.TestCase):
             self.assertEqual(records(c),outside)
             self.assertEqual(repair.rebase(root)['rebound'],0)
             self.assertEqual(records(b),after)
+    def test_registered_router_address_only(self):
+        import subprocess,sys
+        script=pathlib.Path(__file__).with_name('run-node.sh').read_text()
+        code=script.split("<<'PYNAMED'\n",1)[1].split("\nPYNAMED",1)[0]
+        with tempfile.TemporaryDirectory() as d:
+            home=pathlib.Path(d)/'profiles'/'business';home.mkdir(parents=True)
+            cfg=home/'config.yaml'
+            original="model:\n  provider: nous\n  base_url: https://portal.example/v1\nwebapp:\n  public_url: https://old.go.altare.global\nproviders:\n  omni:\n    base_url: http://127.0.0.1:8080/v1\n    key_env: SECRET_POINTER\n  unrelated:\n    base_url: http://127.0.0.1:8080/v1\n"
+            cfg.write_text(original)
+            cmd=[sys.executable,'-c',code,d,'20128','https://stable.example']
+            expected=original.replace('https://old.go.altare.global','https://stable.example').replace('  omni:\n    base_url: http://127.0.0.1:8080/v1','  omni:\n    base_url: http://omniroute:20128/v1')
+            subprocess.run(cmd,check=True)
+            self.assertEqual(cfg.read_text(),expected)
+            subprocess.run(cmd,check=True)
+            self.assertEqual(cfg.read_text(),expected)
 if __name__=='__main__':unittest.main()
