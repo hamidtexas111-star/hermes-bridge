@@ -98,16 +98,30 @@ panel_proxy_up() {
   curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$OMNI_PANEL_PORT/api/monitoring/health" 2>/dev/null
 }
 
-read_owner() { # "<label>\t<stale>" or "\t" when nobody is registered
-  api /node "$NODE_KEY" '{}' 2>/dev/null | node -e '
+read_owner() {
+  api /node "$NODE_KEY" '{}' | node -e '
     let raw="";process.stdin.on("data",c=>raw+=c).on("end",()=>{
-      try{const n=JSON.parse(raw).node;
-        process.stdout.write(n?`${n.label||""}\t${n.stale?1:0}`:"\t")}catch{process.stdout.write("\t")}});'
+      try{const doc=JSON.parse(raw);if(!Object.hasOwn(doc,"node"))throw Error();
+        const n=doc.node;if(n){if(typeof n.label!=="string"||typeof n.stale!=="boolean")throw Error();process.stdout.write(n.label+" "+(n.stale?1:0))}
+        else process.stdout.write("none 1")}catch{process.exitCode=1}});'
 }
-owner_is_other() { # fresh registration that belongs to a different shift
-  local label stale
-  IFS=$'\t' read -r label stale <<<"$(read_owner || true)"
-  [[ -n "${label:-}" && "$label" != "$HERMES_BACKUP_OWNER" && "${stale:-0}" == 0 ]]
+owner_is_other() {
+  local state label stale
+  state=$(read_owner) || return 2
+  read -r label stale <<< "$state"
+  [[ "$label" != none && "$label" != "$HERMES_BACKUP_OWNER" && "$stale" == 0 ]]
+}
+wait_for_state_owner() {
+  local state label stale waited=0
+  while (( waited < STANDBY_TIMEOUT )); do
+    if state=$(read_owner); then
+      read -r label stale <<< "$state"
+      if [[ "$label" == none || "$stale" == 1 || "$label" == "$HERMES_BACKUP_OWNER" ]]; then return 0; fi
+      if [[ "$STANDBY" != 1 ]]; then echo "::notice::another runner still owns the data; not starting"; return 2; fi
+    fi
+    sleep 10; waited=$((waited+10))
+  done
+  echo "::error::could not verify an available state owner"; return 1
 }
 dispatch_successor() {
   # A warm successor is queued into the other lane shortly before this shift ends, so
@@ -138,6 +152,7 @@ cleanup_container() {
   [[ -n "${JOB_PID:-}" ]] && kill "$JOB_PID" >/dev/null 2>&1 || true
   [[ -n "${OMNI_SAVE_PID:-}" ]] && kill "$OMNI_SAVE_PID" >/dev/null 2>&1 || true
   [[ -n "${PERIODIC_SAVE_PID:-}" ]] && kill "$PERIODIC_SAVE_PID" >/dev/null 2>&1 || true
+  [[ -n "${BOOT_BEAT_PID:-}" ]] && kill "$BOOT_BEAT_PID" >/dev/null 2>&1 || true
 }
 
 # OmniRoute keeps provider credentials and gateway keys in its SQLite store. It lives
@@ -173,32 +188,6 @@ release_node() {
 # boot anyway. The live store is therefore mirrored into a file Hermes does not manage
 # (node-auth.json), which rides inside the archive, is unpacked again on restore and is
 # written back into the container once the new gateway is up.
-keep_auth() { # keep_auth <archive> — mirror the live store into the archive
-  local archive=$1 live=$WORK/auth-live.json store=$PROFILE/node-auth.json candidate=""
-  if docker exec -i "$NAME" cat /opt/data/auth.json >"$live" 2>/dev/null \
-     && node -e 'try{const a=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const p=a.providers||{},c=a.credential_pool||{};process.exit(Object.keys(p).length||Object.keys(c).length?0:1)}catch{process.exit(1)}' "$live"; then
-    candidate=$live
-  elif [[ -s "$store" ]]; then
-    candidate=$store
-  fi
-  [[ -n "$candidate" ]] || return 0
-  if [[ "$candidate" != "$store" ]] && ! cmp -s "$candidate" "$store"; then cp -f "$candidate" "$store" 2>/dev/null || return 0; fi
-  chmod 600 "$store" 2>/dev/null || true
-  python3 - "$archive" "$store" <<'PYAUTH' || true
-import shutil, sys, zipfile
-archive, store = sys.argv[1], sys.argv[2]
-payload = open(store, "rb").read()
-tmp = archive + ".embed"
-with zipfile.ZipFile(archive) as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
-    for item in src.infolist():
-        if item.filename == "node-auth.json":
-            continue
-        out.writestr(item, src.read(item.filename))
-    out.writestr("node-auth.json", payload)
-shutil.move(tmp, archive)
-PYAUTH
-  return 0
-}
 restore_auth() { # restore_auth <archive> — unpack the carried store for re-injection
   local archive=$1
   [[ -s "$archive" ]] || return 0
@@ -218,80 +207,12 @@ os.chmod(store, 0o600)
 print("carried provider credentials unpacked from the archive")
 PYAUTH
 }
-inject_auth() { # inject_auth — write the carried store into the live container
-  [[ -s "$PROFILE/node-auth.json" ]] || return 0
-  if docker exec -i "$NAME" sh -c "cat > /opt/data/auth.json && chown $(id -u):$(id -g) /opt/data/auth.json && chmod 600 /opt/data/auth.json" < "$PROFILE/node-auth.json" 2>/dev/null; then
-    echo "provider credentials re-injected into the profile"
-  else
-    echo "::warning::could not re-inject provider credentials"
-  fi
-}
-
 snapshot() {
-  local before after hint hint_epoch saved_id current
-  node node/stability.mjs guard "$WORK" || { echo "::warning::insufficient resources for profile backup; earlier copies retained"; return 1; }
-  before=$(node node/stability.mjs fingerprint "$PROFILE" 2>/dev/null) || before=""
-  # Cheap skip only when the previous verified copy still exists, and never
-  # indefinitely: full content verification at least every 15 minutes.
-  if [[ -n "$before" && -s "$WORK/profile-hint" && "${FORCE_SNAPSHOT:-0}" != 1 ]]; then
-    read -r hint hint_epoch saved_id < "$WORK/profile-hint" || true
-    current=$(date +%s)
-    if [[ "$before" == "$hint" && "$hint_epoch" =~ ^[0-9]+$ && "$saved_id" =~ ^[0-9a-f]{64}$ ]] &&
-      (( current >= hint_epoch && current - hint_epoch < 900 )) &&
-      node backup.mjs list --json | grep -Fq "\"$saved_id\""; then
-      echo "unchanged metadata; verified remote profile retained"; return 0
-    fi
-  fi
-  prune_omni
-  if docker exec "$NAME" hermes backup -o /tmp/rolling.zip >/dev/null 2>&1 \
-     && docker cp "$NAME:/tmp/rolling.zip" "$WORK/rolling.zip" >/dev/null 2>&1; then
-    local fingerprint previous previous_id output remote_id
-    keep_auth "$WORK/rolling.zip"
-    fingerprint=$(python3 - "$WORK/rolling.zip" <<'PY'
-import hashlib, struct, sys, zipfile
-h=hashlib.sha256()
-with zipfile.ZipFile(sys.argv[1]) as z:
-    for item in sorted(z.infolist(),key=lambda i:i.filename):
-        name=item.filename.encode("utf-8"); h.update(struct.pack(">Q",len(name))); h.update(name)
-        h.update(struct.pack(">Q",item.file_size))
-        with z.open(item) as f:
-            for chunk in iter(lambda:f.read(1024*1024),b""): h.update(chunk)
-print(h.hexdigest())
-PY
-    ) || fingerprint=""
-    # Keep the content-based optimization even when logs change metadata.
-    if [[ "${FORCE_SNAPSHOT:-0}" != 1 && -n "$fingerprint" && -s "$WORK/last-content-check" ]]; then
-      read -r previous previous_id hint_epoch < "$WORK/last-content-check" || true
-      current=$(date +%s)
-      if [[ "$previous" == "$fingerprint" && "$previous_id" =~ ^[0-9a-f]{64}$ && "$hint_epoch" =~ ^[0-9]+$ ]] &&
-        (( current >= hint_epoch && current - hint_epoch < 900 )) && node backup.mjs list --json | grep -Fq "\"$previous_id\""; then
-        echo "unchanged profile content; verified remote copy retained"
-        rm -f "$WORK/rolling.zip" "$WORK/rolling.zip.embed" "$WORK/auth-live.json"
-        docker exec "$NAME" rm -f /tmp/rolling.zip >/dev/null 2>&1 || true
-        return 0
-      fi
-    fi
-    # The carried store is already embedded by keep_auth; here the archive is uploaded.
-    output=$(SOURCE_ZIP="$WORK/rolling.zip" REMOTE_VERIFIED_ONLY=1 node backup.mjs create --upload) || { echo "$output"; echo "::warning::backup upload failed"; return 1; }
-    echo "$output"
-    remote_id=$(printf "%s\n" "$output" | awk '/Remote backup verified/{print $4}' | tail -1)
-    if [[ -n "$fingerprint" && "$remote_id" =~ ^[0-9a-f]{64}$ ]]; then
-      printf "%s %s %s\n" "$fingerprint" "$remote_id" "$(date +%s)" > "$WORK/last-content-check"
-      after=$(node node/stability.mjs fingerprint "$PROFILE" 2>/dev/null) || after=""
-      if [[ -n "$before" && "$before" == "$after" ]]; then printf "%s %s %s\n" "$after" "$(date +%s)" "$remote_id" > "$WORK/profile-hint"; else rm -f "$WORK/profile-hint"; fi
-      # Only remove generated temporary copies after remote verification.
-      rm -f "$WORK/rolling.zip" "$WORK/rolling.zip.embed" "$WORK/auth-live.json"
-      docker exec "$NAME" rm -f /tmp/rolling.zip >/dev/null 2>&1 || true
-    fi
-  else
-    echo "::warning::archive failed"
-    return 1
-  fi
+  node node/stability.mjs guard "$WORK" || { echo "::warning::insufficient resources for runtime checkpoint"; return 1; }
+  flock -w 30 "$WORK/runtime.lock" node node/durable-state.mjs save "$PROFILE" "$PROJECT_DIR" "$VAULT" "$WORK"
 }
-project_checkpoint() {
-  [[ "$PROJECT_STATE_WRITABLE" == 1 ]] || return 0
-  flock -w 20 "$WORK/project.lock" node node/project-state.mjs save "$PROJECT_DIR" "$VAULT" "$WORK"
-}
+# Workspace is included in the same authoritative generation as Hermes.
+project_checkpoint() { return 0; }
 queue_checkpoint() {
   local state
   if state=$(timeout 45 node node/stability.mjs queue "$VAULT"); then
@@ -315,16 +236,31 @@ periodic_data_checkpoint() {
 }
 final_backup() {
   [[ "${BACKED_UP_ON_EXIT:-0}" == 1 ]] && return 0
-  echo "::group::final backup"
-  if [[ -n "${PERIODIC_SAVE_PID:-}" ]]; then wait "$PERIODIC_SAVE_PID" || true; PERIODIC_SAVE_PID=""; fi
-  if declare -F omni_final_checkpoint >/dev/null; then omni_final_checkpoint || echo "::warning::independent router checkpoint not verified; earlier copies retained"; fi
-  project_checkpoint || echo "::warning::project checkpoint failed; retained earlier copies"
-  if ! FORCE_SNAPSHOT=1 snapshot; then
-    echo "::error::final backup not verified; retained remote snapshots remain intact"
+  echo "::group::final durable checkpoint"
+  (while true; do heartbeat || true; sleep 30; done) & local beat_pid=$!
+  [[ -z "${PERIODIC_SAVE_PID:-}" ]] || wait "$PERIODIC_SAVE_PID" || true
+  PERIODIC_SAVE_PID=""
+  [[ -z "${OMNI_SAVE_PID:-}" ]] || wait "$OMNI_SAVE_PID" || true
+  OMNI_SAVE_PID=""
+  # No new application writes can race the final checkpoint. Keep the existing
+  # ownership registered during upload, so an unrelated runner cannot publish state.
+  if ! docker stop -t 45 "$NAME" >/dev/null 2>&1; then echo "::error::could not cleanly stop Hermes"; kill "$beat_pid" 2>/dev/null || true; return 1; fi
+  if [[ "${OMNI_STATE_WRITABLE:-0}" == 1 ]]; then
+    docker stop -t 45 "$OMNI_NAME" >/dev/null 2>&1 || { echo "::error::could not cleanly stop router"; kill "$beat_pid" 2>/dev/null || true; return 1; }
+  fi
+  local failed=0
+  if ! snapshot && ! snapshot; then failed=1; fi
+  if [[ "${OMNI_STATE_WRITABLE:-0}" == 1 ]]; then
+    if ! node node/omni-state.mjs save "$OMNI_DATA" "$VAULT" "$WORK" && ! node node/omni-state.mjs save "$OMNI_DATA" "$VAULT" "$WORK"; then failed=1; fi
+  fi
+  queue_checkpoint
+  kill "$beat_pid" 2>/dev/null || true
+  wait "$beat_pid" 2>/dev/null || true
+  if (( failed )); then
+    echo "::error::final save not verified; previous committed heads retained"
     echo "::endgroup::"
     return 1
   fi
-  queue_checkpoint
   BACKED_UP_ON_EXIT=1
   echo "::endgroup::"
 }
@@ -332,6 +268,7 @@ final_backup() {
 finish() {
   set +e
   trap - EXIT INT TERM
+  [[ -z "${BOOT_BEAT_PID:-}" ]] || { kill "$BOOT_BEAT_PID" 2>/dev/null || true; wait "$BOOT_BEAT_PID" 2>/dev/null || true; BOOT_BEAT_PID=""; }
   if [[ -n "${JOB_PID:-}" ]] && kill -0 "$JOB_PID" 2>/dev/null; then kill "$JOB_PID" 2>/dev/null || true; wait "$JOB_PID" || true; fi
   [[ "${SKIP_FINAL:-0}" == 1 ]] || final_backup
   [[ "${SKIP_RELEASE:-0}" == 1 ]] || release_node
@@ -347,6 +284,11 @@ docker pull --quiet "$IMAGE" || { echo "::error::could not pull the agent image"
 echo "::endgroup::"
 
 echo "::group::profile"
+# Do not unpack early and then let a warm runner restore stale project/auth state.
+SKIP_RELEASE=1
+if wait_for_state_owner; then :; else rc=$?; [[ "$rc" == 2 ]] && exit 0; exit 1; fi
+RESTORE_MODE=$(node node/durable-state.mjs restore "$PROFILE" "$PROJECT_DIR" "$VAULT" "$WORK") || exit 1
+echo "Runtime source: $RESTORE_MODE"
 # Restore into a fresh staging directory first. Never publish or back up a
 # partial import; preserve the prior working directory on any error.
 import_verified_zip() {
@@ -384,124 +326,68 @@ PYCHECK
   echo "Hermes profile import and SQLite integrity verified"
 }
 RESTORE_ID=""
-if ! RESTORE_ROWS=$(node backup.mjs list --json); then
-  echo "::error::cannot inspect remote snapshots; refusing to initialize empty profile"; exit 1
-fi
-if ! RESTORE_IDS=$(printf '%s' "$RESTORE_ROWS" | node -e '
-  let raw="";process.stdin.on("data",c=>raw+=c).on("end",()=>{
-    try{const rows=JSON.parse(raw);if(!Array.isArray(rows)||rows.some(x=>!/^[a-f0-9]{64}$/.test(x.id)))throw Error();process.stdout.write(rows.map(x=>x.id).join("\n"))}catch{process.exitCode=1}
-  });'); then echo "::error::invalid remote manifest"; exit 1; fi
-import_flags=""
-if [[ -n "$RESTORE_IDS" ]]; then
-  if docker run --rm "$IMAGE" import --help 2>/dev/null | grep -q -- '--messaging-off'; then
-    import_flags="${IMPORT_FLAGS:---keep-host --messaging-off --routines-paused}"
-  else
-    echo "::error::image does not support safe restore flags; refusing to restore"; exit 1
-  fi
-  while IFS= read -r candidate; do
-    [[ -n "$candidate" ]] || continue
-    candidate_zip="$WORK/restore-$candidate.zip"
-    echo "checking remote profile $candidate"
-    if node backup.mjs recover "$candidate" "$candidate_zip" && import_verified_zip "$candidate_zip"; then
-      RESTORE_ID="$candidate"
-      RESTORE_ZIP="$candidate_zip"
-      restore_auth "$RESTORE_ZIP"
-      break
+RESTORE_ZIP=""
+if [[ "$RESTORE_MODE" == LEGACY ]]; then
+  RESTORE_ROWS=$(node backup.mjs list --json) || { echo "::error::cannot inspect legacy snapshots"; exit 1; }
+  RESTORE_ID=$(printf '%s' "$RESTORE_ROWS" | node -e '
+    let raw="";process.stdin.on("data",c=>raw+=c).on("end",()=>{
+      try{const rows=JSON.parse(raw);if(!Array.isArray(rows)||rows.some(x=>!/^[a-f0-9]{64}$/.test(x.id)))throw Error();process.stdout.write(rows[0]?.id||"")}catch{process.exitCode=1}
+    });') || exit 1
+  if [[ -n "$RESTORE_ID" ]]; then
+    if docker run --rm "$IMAGE" import --help 2>/dev/null | grep -q -- '--messaging-off'; then
+      import_flags="${IMPORT_FLAGS:---keep-host --messaging-off --routines-paused}"
+    else echo "::error::legacy importer unavailable"; exit 1; fi
+    RESTORE_ZIP="$WORK/restore-$RESTORE_ID.zip"
+    node backup.mjs recover "$RESTORE_ID" "$RESTORE_ZIP" && import_verified_zip "$RESTORE_ZIP" || { echo "::error::latest legacy profile cannot be restored; refusing rollback"; exit 1; }
+    restore_auth "$RESTORE_ZIP"
+    if [[ -s "$PROFILE/node-auth.json" ]]; then
+      cp "$PROFILE/node-auth.json" "$PROFILE/auth.json"
+      chmod 600 "$PROFILE/auth.json"
     fi
-    echo "::warning::checkpoint rejected; trying older verified version"
-  done <<< "$RESTORE_IDS"
-  [[ -n "$RESTORE_ID" ]] || { echo "::error::all restore candidates failed; earlier copies retained"; exit 1; }
-else
-  echo "no remote archive yet; starting with an empty profile"
+  else
+    echo "No stored legacy profile; first initialization"
+  fi
+  if [[ -d "$PROFILE/omniroute-data" && ! -e "$OMNI_DATA" ]]; then
+    mv "$PROFILE/omniroute-data" "$OMNI_DATA" || exit 1
+  fi
+  node node/project-state.mjs restore "$PROJECT_DIR" "$VAULT" "$WORK" || { echo "::error::current project state unavailable; refusing rollback"; exit 1; }
+elif [[ "$RESTORE_MODE" != RESTORED ]]; then
+  echo "::error::unexpected authoritative restore result"; exit 1
 fi
-# Migrate the router directory carried by legacy Hermes archives without
-# deleting data. When an independent directory already exists, preserve the
-# legacy copy in the imported profile until the standalone restore is verified.
-if [[ -d "$PROFILE/omniroute-data" && ! -e "$OMNI_DATA" ]]; then
-  mkdir -p "$(dirname "$OMNI_DATA")"
-  mv "$PROFILE/omniroute-data" "$OMNI_DATA" || { echo "::error::could not preserve legacy router directory"; exit 1; }
-fi
-# Independent project files are recovered before the process can modify them.
-export HERMES_PROJECT_CHECKPOINT_READY=0
-if node node/project-state.mjs restore "$PROJECT_DIR" "$VAULT" "$WORK"; then
-  PROJECT_STATE_WRITABLE=1
-  PROJECT_MOUNT_MODE=""
-  export HERMES_PROJECT_CHECKPOINT_READY=1
-else
-  echo "::warning::project vault not verified; no project backups will be overwritten"
-  mkdir -p "$PROJECT_DIR"
-fi
+mkdir -p "$PROJECT_DIR" "$PROFILE/runtime-home/.local/bin" "$PROFILE/runtime-home/bin"
+PROJECT_STATE_WRITABLE=1
+PROJECT_MOUNT_MODE=""
+export HERMES_PROJECT_CHECKPOINT_READY=1
 export HERMES_PROJECT_DIR="$PROJECT_DIR" BACKUP_DIR="$VAULT"
 # hermes import --keep-host keeps this machine's host config, which is what we want for
 # the listener and the tunnel, but it also drops the archived model/provider setup. The
 # router entry and the model choice are the part of a profile that makes the agent work,
 # so they are merged back from the same archive (and only those keys).
-merge_migrated_config() { # merge_migrated_config <archive>
-  [[ -s "$PROFILE/config.yaml" && -f "$1" ]] || return 0
-  python3 - "$1" "$PROFILE/config.yaml" <<'PY'
-import re, sys, zipfile
+merge_migrated_config() {
+  [[ -n "$1" && -s "$1" ]] || return 0
+  python3 - "$1" "$PROFILE" <<'PYMIG'
+import sys,zipfile,os
 from pathlib import Path
-archive, live = sys.argv[1], Path(sys.argv[2])
-TAKE = ('model', 'model_aliases', 'model_catalog', 'providers')
-def blocks(text):
-    found, current, buf = {}, None, []
-    for line in text.splitlines(True):
-        m = re.match(r'^([A-Za-z_][\w-]*):(\s|$)', line)
-        if m:
-            if current:
-                found[current] = ''.join(buf)
-            current, buf = m.group(1), [line]
-        elif current is not None:
-            buf.append(line)
-    if current:
-        found[current] = ''.join(buf)
-    return found
-def duplicates(text):
-    keys = re.findall(r'(?m)^([A-Za-z_][\w-]*):', text)
-    return {k for k in keys if keys.count(k) > 1}
-try:
-    with zipfile.ZipFile(archive) as z:
-        src = z.read('config.yaml').decode('utf-8', 'replace')
-except Exception:
-    print('no archived configuration to merge')
-    raise SystemExit(0)
-text = live.read_text(encoding='utf-8')
-want = [k for k in TAKE if k in blocks(src)]
-if not want:
-    raise SystemExit(0)
-merged = text
-for key in want:
-    block = blocks(src)[key]
-    if key in blocks(text):
-        merged = merged.replace(blocks(text)[key], block, 1)
-    else:
-        merged = merged.rstrip('\n') + '\n\n' + block.rstrip('\n') + '\n'
-if not duplicates(merged) <= duplicates(text):
-    print('migrated configuration would duplicate a section; keeping the host configuration')
-    raise SystemExit(1)
-(live.with_name('config.yaml.pre-migration')).write_text(text, encoding='utf-8')
-live.write_text(merged, encoding='utf-8')
-print('merged migrated sections: ' + ', '.join(want))
-# Provider keys live in .env; the import keeps the host .env and can drop the archived
-# provider credentials, which would leave the merged providers without a key. Only keys
-# the host does not define are added, so nothing this machine set is overwritten.
-env = live.with_name('.env')
-if env.exists():
-    try:
-        with zipfile.ZipFile(archive) as z:
-            archived = z.read('.env').decode('utf-8', 'replace')
-    except Exception:
-        archived = ''
-    if archived:
-        current = env.read_text(encoding='utf-8')
-        have = set(re.findall(r'(?m)^([A-Za-z_][A-Za-z0-9_]*)', current))
-        extra = [line for line in archived.splitlines()
-                 if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', line) and line.split('=', 1)[0] not in have]
+archive,root=sys.argv[1],Path(sys.argv[2])
+with zipfile.ZipFile(archive) as z:
+    if 'config.yaml' not in z.namelist(): raise ValueError('legacy configuration absent')
+    data=z.read('config.yaml')
+    if not data.strip(): raise ValueError('legacy configuration empty')
+    dest=root/'config.yaml'
+    tmp=root/'.migration-config'
+    tmp.write_bytes(data);os.chmod(tmp,0o600);os.replace(tmp,dest)
+    # Recover archived .env only when present; old Hermes exports may redact it.
+    # Existing imported .env entries are not silently overridden.
+    if '.env' in z.namelist():
+        import re
+        target=root/'.env'; archived=z.read('.env').decode('utf-8','replace')
+        current=target.read_text(encoding='utf-8') if target.exists() else ''
+        have=set(re.findall(r'(?m)^([A-Za-z_][A-Za-z0-9_]*)=',current))
+        extra=[line for line in archived.splitlines() if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=',line) and line.split('=',1)[0] not in have]
         if extra:
-            env.with_name('.env.pre-migration').write_text(current, encoding='utf-8')
-            env.write_text(current.rstrip('\n') + '\n' + '\n'.join(extra) + '\n', encoding='utf-8')
-            print('restored %d archived provider key(s) into .env' % len(extra))
-PY
+            target.write_text(current.rstrip('\n')+'\n'+'\n'.join(extra)+'\n',encoding='utf-8')
+            os.chmod(target,0o600)
+PYMIG
 }
 
 configure_profile() {
@@ -614,7 +500,17 @@ start_gateway() {
     auth_env+=(-e HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="${HERMES_WEBAPP_PASSWORD:?set HERMES_WEBAPP_PASSWORD}")
     auth_env+=(-e HERMES_DASHBOARD_BASIC_AUTH_SECRET="${HERMES_WEBAPP_SECRET:?set HERMES_WEBAPP_SECRET}")
   fi
+  local image_path
+  image_path=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" | sed -n 's/^PATH=//p' | head -1)
+  [[ -n "$image_path" ]] || image_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   docker run -d --name "$NAME" --restart no --network "$RUNTIME_NETWORK" \
+    -e HERMES_HOME=/opt/data -e HOME=/opt/data/runtime-home \
+    -e PATH="/opt/data/runtime-home/.local/bin:/opt/data/runtime-home/bin:$image_path" \
+    -e XDG_DATA_HOME=/opt/data/runtime-home/.local/share -e XDG_CONFIG_HOME=/opt/data/runtime-home/.config \
+    -e XDG_CACHE_HOME=/tmp/hermes-cache -e PIP_CACHE_DIR=/tmp/hermes-pip-cache -e UV_CACHE_DIR=/tmp/hermes-uv-cache \
+    -e PYTHONUSERBASE=/opt/data/runtime-home/.local -e PIPX_HOME=/opt/data/runtime-home/.local/pipx \
+    -e PIPX_BIN_DIR=/opt/data/runtime-home/.local/bin -e UV_TOOL_DIR=/opt/data/runtime-home/.local/uv-tools \
+    -e UV_TOOL_BIN_DIR=/opt/data/runtime-home/.local/bin -e NPM_CONFIG_PREFIX=/opt/data/runtime-home/.local \
     ${provider_env[@]+"${provider_env[@]}"} \
     ${auth_env[@]+"${auth_env[@]}"} \
     -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
@@ -622,20 +518,6 @@ start_gateway() {
     -p 127.0.0.1:9120:9120 -p 127.0.0.1:8642:8642 \
     -v "$PROFILE:/opt/data" -v "$PROJECT_DIR:/workspace$PROJECT_MOUNT_MODE" -e HERMES_PROJECT_DIR=/workspace -e TERMINAL_CWD=/workspace --shm-size=1g "$IMAGE" gateway run >/dev/null
 }
-start_gateway
-for i in $(seq 1 60); do
-  if gateway_up; then echo "gateway is answering after ${i}s"; break; fi
-  if [[ $i -eq 60 ]]; then
-    echo "::error::gateway did not answer on 127.0.0.1:9120"
-    docker logs --tail 60 "$NAME" || true
-    exit 1
-  fi
-  sleep 1
-done
-# The profile import intentionally drops provider credentials, so the copy kept by
-# the last snapshot is written back when the gateway is already running. Without it
-# every Nous Portal login dies at the next shift change.
-inject_auth
 echo "::endgroup::"
 
 echo "::group::tunnel"
@@ -674,70 +556,37 @@ fi
 NODE_URL="$TUNNEL_URL"
 AGENT_TUNNEL_PID=$TUNNEL_PID
 echo "private tunnel ready"
-for i in $(seq 1 20); do
-  probe_public "$NODE_URL" && break || sleep 3
-done
-# A standby runner is fully booted but waits for the serving shift to leave, which is
-# what turns a two minute handover into a few seconds.
-if [[ "$STANDBY" == 1 ]]; then
-  echo "::group::standby"
-  waited=0
-  while (( waited < STANDBY_TIMEOUT )); do
-    owner_is_other || break
-    echo "waiting for the serving shift to release the front door (${waited}s)"
-    sleep 10
-    waited=$((waited+10))
-  done
-  if owner_is_other; then
-    echo "::error::the front door never became free; leaving it to the running shift"
-    SKIP_FINAL=1; SKIP_RELEASE=1
+# Recheck authoritative head immediately before publishing the new route.
+node node/durable-state.mjs assert-head "$PROFILE" "$PROJECT_DIR" "$VAULT" "$WORK" || exit 1
+if [[ "$RESTORE_MODE" == LEGACY ]]; then
+  currentLegacy=$(node backup.mjs list --json | node -e 'let raw="";process.stdin.on("data",c=>raw+=c).on("end",()=>{try{const a=JSON.parse(raw);if(!Array.isArray(a))throw Error();process.stdout.write(a[0]?.id||"")}catch{process.exitCode=1}})')
+  [[ "$currentLegacy" == "$RESTORE_ID" ]] || { echo "::error::legacy head advanced during boot; refusing stale data"; exit 1; }
+fi
+if owner_is_other; then echo "::error::another runner owns data"; exit 1; else rc=$?; [[ "$rc" == 1 ]] || exit 1; fi
+if ! register_node; then exit 1; fi
+SKIP_RELEASE=0
+# Confirm that no head advanced during ownership acquisition.
+node node/durable-state.mjs assert-head "$PROFILE" "$PROJECT_DIR" "$VAULT" "$WORK" || exit 1
+# Protect ownership throughout restore verification and application boot.
+(while true; do heartbeat || true; sleep 30; done) & BOOT_BEAT_PID=$!
+echo "initial authoritative checkpoint (before Hermes starts)"
+if snapshot; then printf 'ok\n' > "$WORK/profile-backup-status"; else printf 'failed\n' > "$WORK/profile-backup-status"; echo "::error::initial runtime checkpoint not verified"; exit 1; fi
+
+start_gateway
+for i in $(seq 1 60); do
+  if gateway_up; then echo "gateway is answering after ${i}s"; break; fi
+  if [[ $i -eq 60 ]]; then
+    echo "::error::gateway did not answer on 127.0.0.1:9120"
+    docker logs --tail 60 "$NAME" || true
     exit 1
   fi
-  # Anything the previous shift archived after our restore is newer than our memory.
-  LATEST_ID=$(node backup.mjs list --json | node -e '
-    let raw="";process.stdin.on("data",c=>raw+=c).on("end",()=>{
-      try{process.stdout.write(JSON.parse(raw)[0]?.id||"")}catch{process.stdout.write("")}
-    });')
-  if [[ -n "${LATEST_ID:-}" && "$LATEST_ID" != "${RESTORE_ID:-}" ]]; then
-    echo "picking up the last archive from the outgoing shift"
-    SKIP_FINAL=1; SKIP_RELEASE=1
-    if node backup.mjs recover "$LATEST_ID" "$WORK/restore-late.zip" \
-        && docker stop "$NAME" >/dev/null \
-       && import_verified_zip "$WORK/restore-late.zip"; then
-      RESTORE_ID=$LATEST_ID
-      restore_auth "$WORK/restore-late.zip"
-      configure_profile
-      start_gateway
-      for i in $(seq 1 40); do gateway_up && break; sleep 1; done
-      if ! gateway_up; then echo "::error::gateway failed after restoring newest profile"; exit 1; fi
-      # The import of the newest archive wiped the live store again; put it back.
-      inject_auth
-      SKIP_FINAL=0; SKIP_RELEASE=0
-    else
-      echo "::error::could not adopt newest archive; refusing to publish an older profile"
-      exit 1
-    fi
-  fi
-  echo "::endgroup::"
-elif owner_is_other; then
-  # A recovery dispatch that finds a healthy shift must not fight it for the address.
-  echo "::error::shift $(read_owner | cut -f1) is already serving; standing down"
-  SKIP_FINAL=1; SKIP_RELEASE=1
-  exit 0
-fi
-# The agent is live from here on: register before the router is even unpacked, so the
-# public address comes back as early as possible after a handover.
-if ! register_node; then SKIP_FINAL=1; SKIP_RELEASE=1; exit 1; fi
-# Only now does the second image start downloading: it used to compete with the image
-# the agent needs to boot, which pushed the public address back by a minute.
+  sleep 1
+done
+for i in $(seq 1 20); do probe_public "$NODE_URL" && break || sleep 3; done
 docker pull --quiet "$OMNI_IMAGE" & OMNI_PULL=$!
 READY_MARK="${GITHUB_WORKSPACE:-$PWD}/.node-ready"
 touch "$WORK/ready" "$READY_MARK"
 SKIP_FINAL=0
-# A cancelled job is killed, not asked politely, so the trap cannot be relied on.
-# Taking a snapshot as soon as we are live keeps the loss window short.
-echo "initial snapshot"
-if snapshot; then printf 'ok\n' > "$WORK/profile-backup-status"; else printf 'failed\n' > "$WORK/profile-backup-status"; echo "::warning::initial checkpoint not verified"; fi
 echo "::endgroup::"
 
 echo "::group::omniroute"
@@ -818,7 +667,8 @@ mkdir -p "$OMNI_DATA"
 OMNI_STATE_WRITABLE=1
 if ! node node/omni-state.mjs restore "$OMNI_DATA" "$VAULT" "$WORK"; then
   OMNI_STATE_WRITABLE=0
-  echo "::warning::independent router restore not verified; keeping existing recovered data and preventing overwrites"
+  echo "::error::latest router checkpoint not verified; refusing to start stale router"
+  exit 1
 fi
 # A provider egress proxy written for a host where the router shared a namespace
 # (127.0.0.1:port) cannot be reached from a container on its own bridge network:
@@ -864,6 +714,7 @@ fi
 echo "::endgroup::"
 
 start_omni_checkpoint
+[[ -z "${BOOT_BEAT_PID:-}" ]] || { kill "$BOOT_BEAT_PID" 2>/dev/null || true; wait "$BOOT_BEAT_PID" 2>/dev/null || true; BOOT_BEAT_PID=""; }
 echo "::group::serve"
 started=$SECONDS
 next_backup=$((SECONDS+BACKUP_EVERY))
@@ -990,8 +841,9 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
     #    its registration or its archives.
     if (( SECONDS >= next_owner )); then
       next_owner=$((SECONDS+OWNER_CHECK_EVERY))
-      IFS=$'\t' read -r owner_label owner_stale <<<"$(read_owner || true)"
-      if [[ -n "${owner_label:-}" && "$owner_label" != "$HERMES_BACKUP_OWNER" && "${owner_stale:-0}" == 0 ]]; then
+      state=$(read_owner) || { echo "::warning::owner check unavailable"; state="none 1"; }
+      read -r owner_label owner_stale <<< "$state"
+      if [[ -n "${owner_label:-}" && "$owner_label" != none && "$owner_label" != "$HERMES_BACKUP_OWNER" && "${owner_stale:-0}" == 0 ]]; then
         echo "::error::shift $owner_label owns the front door; standing down"
         SKIP_FINAL=1; SKIP_RELEASE=1
         exit 0
@@ -1010,7 +862,9 @@ done
 # Archive first, release second: the successor is queued the moment this job ends, so
 # nothing that can be done earlier may sit between the last snapshot and the handover.
 [[ -n "${JOB_PID:-}" ]] && wait "$JOB_PID" || true
-final_backup
+if ! final_backup; then SKIP_FINAL=1; exit 1; fi
+SKIP_FINAL=1
 release_node
+SKIP_RELEASE=1
 echo "handing over after ${SECONDS}s"
 echo "::endgroup::"

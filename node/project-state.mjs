@@ -74,14 +74,14 @@ async function main(){
    }else{
      const rows=await client.list();
      if(!rows.length){mkdirSync(data,{recursive:true,mode:0o700});console.log('New dedicated workspace; no stored projects');return}
-     for(const row of rows){
+     for(const row of rows.slice(0,1)){
        const stage=mkdtempSync(join(dirname(data),'.projects-stage-'));let old;
        try{
          const archive=join(temp,'projects.zip');writeFileSync(archive,await client.recover(row),{mode:0o600});py('unpack',archive,stage);
          if(existsSync(data)){old=join(dirname(data),'.projects-before-'+Date.now());renameSync(data,old)}
          try{renameSync(stage,data)}catch(e){if(old)renameSync(old,data);throw e}
          console.log('Independent workspace restored and verified');return
-       }catch(e){console.warn('Project checkpoint failed; trying older verified copy');}
+       }catch(e){console.warn('Latest project checkpoint failed; refusing rollback');}
        finally{rmSync(stage,{recursive:true,force:true})}
      }throw Error('no valid workspace checkpoint');
    }
