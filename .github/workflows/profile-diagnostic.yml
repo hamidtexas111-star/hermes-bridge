@@ -29,8 +29,10 @@ jobs:
           class NoRedirect(u.HTTPRedirectHandler):
               def redirect_request(self,*a,**k): return None
           cli=u.build_opener(u.HTTPCookieProcessor(http.cookiejar.CookieJar()),NoRedirect())
-          def req(path,body=None):
-              h={'Accept':'application/json','Origin':origin,'Referer':origin+'/'}
+          def req(path,body=None,mode='native'):
+              h={'Accept':'application/json','User-Agent':'HermesProfileDiagnostic/1.0'}
+              if mode in ('origin','both'): h['Origin']=origin
+              if mode in ('referer','both'): h['Referer']=origin+'/' 
               if body is not None: h['Content-Type']='application/json'
               t=time.monotonic()
               try:
@@ -38,9 +40,15 @@ jobs:
                       try: d=json.loads(r.read(4_000_000))
                       except Exception: d={}
                       return r.status,d,round(time.monotonic()-t,2)
-              except e.HTTPError as err: return err.code,{},round(time.monotonic()-t,2)
+              except e.HTTPError as err:
+                  raw=err.read(4000).decode(errors='replace').lower()
+                  flags=[k for k in ('origin','host','csrf','cloudflare','forbidden','denied','unauthorized','authentication','rate limit','challenge','node offline','node restarting') if k in raw]
+                  print('HTTP failure classification',err.code,','.join(flags) or 'unclassified')
+                  return err.code,{},round(time.monotonic()-t,2)
               except Exception: return 0,{},round(time.monotonic()-t,2)
-          status,d,_=req('/api/status'); print('live status',status)
+          for variant in ('native','origin','referer','both'):
+              status,d,elapsed=req('/api/status',mode=variant); print('live status',variant,status,elapsed,'seconds')
+          status,d,_=req('/api/status')
           if not os.environ.get('PASSWORD'): print('No basic credential configured; live auth skipped'); raise SystemExit(0)
           code,_,elapsed=req('/auth/password-login',{'provider':'basic','username':'admin','password':os.environ['PASSWORD']})
           print('live login',code,elapsed,'seconds')
@@ -119,6 +127,8 @@ jobs:
               time.sleep(2)
           else: raise SystemExit('Isolated gateway not ready')
           print('Isolated gateway responds')
+          status,details,_=call('/api/status')
+          print('Isolated release',str(details.get('version','unknown'))[:20],str(details.get('release_date','unknown'))[:20])
           code,d,_=call('/api/profiles');print('isolated profiles',code)
           if code!=200:raise SystemExit('Profile API authentication failed')
           names=sorted({x.get('name') for x in d.get('profiles',[]) if isinstance(x,dict) and isinstance(x.get('name'),str)})
@@ -132,7 +142,9 @@ jobs:
               try: host=p.urlsplit(str(url)).hostname
               except Exception:host=None
               transport='loopback' if host in ('127.0.0.1','localhost','::1') else 'internal-router' if host=='omniroute' else 'other' if host else 'unset'
-              print(label,'config exists',bool(cfg),'router transport',transport,'model configured',bool(model.get('default') if isinstance(model,dict) else model))
+              web=cfg.get('webapp',{}) if isinstance(cfg,dict) else {}
+              public=web.get('public_url') if isinstance(web,dict) else None
+              print(label,'config exists',bool(cfg),'router transport',transport,'model configured',bool(model.get('default') if isinstance(model,dict) else model),'public URL', 'stable' if public=='https://hermes-bridge-1518610599.designhamid53.workers.dev' else 'other' if public else 'unset')
               q=p.urlencode({'profile':n})
               for endpoint in ('/api/model/info','/api/model/options','/api/profiles/sessions'):
                   code,res,elapsed=call(endpoint+'?'+q+('&limit=2' if endpoint.endswith('/sessions') else ''))
@@ -152,13 +164,54 @@ jobs:
                   except Exception: print(label,'session schema check unavailable')
               # Safe mutation only here, in a throw-away offline copy: reselect the configured model.
               if sid and isinstance(model,dict) and model.get('provider') and model.get('default'):
-                  payload={'scope':'session','session_id':sid[0],'provider':model['provider'],'model':model['default']}
+                  payload={'scope':'main','provider':model['provider'],'model':model['default']}
                   code,res,elapsed=call('/api/model/set?'+q,payload)
-                  print(label,'isolated reselect model in existing session',code,elapsed,'seconds')
+                  print(label,'isolated profile model assignment',code,elapsed,'seconds')
                   if code>=400:
                       # Report only schema field names, never model IDs, raw errors, session IDs or data.
                       detail=res.get('detail') if isinstance(res,dict) else None
                       if isinstance(detail,list):
                           locations=[x.get('loc',[]) for x in detail if isinstance(x,dict)]
                           print(label,'validation fields',[[v for v in loc if v in ('body','scope','provider','model','session_id','query')] for loc in locations])
+                  try:
+                      from websockets.sync.client import connect
+                      import uuid
+                      wsorigin='ws://127.0.0.1:9120/api/ws?'+p.urlencode({'token':token})
+                      with connect(wsorigin,open_timeout=8,close_timeout=2,max_size=8*1024*1024) as ws:
+                          def rpc(method,params):
+                              rid=uuid.uuid4().hex
+                              ws.send(json.dumps({'jsonrpc':'2.0','id':rid,'method':method,'params':params}))
+                              end=time.monotonic()+15
+                              while time.monotonic()<end:
+                                  out=json.loads(ws.recv(timeout=max(0.2,end-time.monotonic())))
+                                  if isinstance(out,dict) and out.get('id')==rid:return out
+                              return {}
+                          def summarize(method,res):
+                              er=res.get('error',{}) if isinstance(res,dict) else {}
+                              msg=str(er.get('message','')).lower() if isinstance(er,dict) else ''
+                              known=[v for v in ('use_session_mutation_model','invalid_params','permission_denied','session_not_found','revision_conflict','stale_generation','session_busy','unknown method','unauthorized','forbidden','profile_not_found','model_unavailable','runtime_offline') if v in msg]
+                              print(label,method,'result' if 'result' in res else 'error',er.get('code') if isinstance(er,dict) else None,','.join(known) or 'unclassified')
+                          r=rpc('session.resume',{'session_id':sid[0],'profile':n})
+                          summarize('WS session.resume',r)
+                          val=r.get('result',{})
+                          def find_key(o,k):
+                              if isinstance(o,dict):
+                                  if k in o and isinstance(o[k],int):return o[k]
+                                  for v in o.values():
+                                      f=find_key(v,k)
+                                      if f is not None:return f
+                              if isinstance(o,list):
+                                  for v in o:
+                                      f=find_key(v,k)
+                                      if f is not None:return f
+                          old=rpc('config.set',{'session_id':sid[0],'profile':n,'key':'model','value':str(model['default'])+' --provider '+str(model['provider'])})
+                          summarize('WS legacy model change',old)
+                          rev=find_key(val,'revision'); gen=find_key(val,'generation')
+                          print(label,'revision present',rev is not None,'generation present',gen is not None)
+                          if rev is not None:
+                              params={'session_id':sid[0],'profile':n,'request_id':uuid.uuid4().hex,'expected_revision':rev,'operation':'model','payload':{'provider':model['provider'],'model':model['default']}}
+                              if gen is not None:params['expected_generation']=gen
+                              summarize('WS fenced model change',rpc('session.mutate',params))
+                  except Exception as exc:
+                      print(label,'WS protocol test error',type(exc).__name__)
           PY
