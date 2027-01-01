@@ -72,10 +72,10 @@ if [[ "$url" == *"127.0.0.1:9120"* ]]; then
   [[ -n "$wfmt" ]] && printf "200"
   exit 0
 fi
-if [[ "$url" == *"127.0.0.1:20128"* ]]; then
+if [[ "$url" == *"127.0.0.1:20128"* || "$url" == *"127.0.0.1:20129"* ]]; then
   [[ -f "$S/omni.down" ]] && exit 7
   [[ -n "$wfmt" ]] && printf "200"
-  printf '{"status":"healthy"}'
+  [[ "$out" != /dev/null ]] && printf '{"status":"healthy"}'
   exit 0
 fi
 if [[ "$url" == *"trycloudflare.com"* ]]; then
@@ -113,6 +113,9 @@ SH
 
 cat > "$STUB/timeout" <<'SH'
 #!/usr/bin/env bash
+# Exercise bounded Docker recovery against the fake Docker implementation.
+# The job-worker still stays stubbed: no real inference or remote calls.
+if [[ "${2:-}" == docker ]]; then shift; exec "$@"; fi
 exit 0
 SH
 
@@ -169,7 +172,7 @@ rm -f "$STATE/gateway.down"
 touch "$STATE/omni.down"
 wait_for "a dead router stops being advertised" \
   '[ "$(grep -c "\"kind\":\"heartbeat\"" "$STATE/bridge.log")" -gt 0 ] && grep -q "\"omni\":null" "$STATE/bridge.log"'
-check "the router container is restarted" 'grep -q "rm -f omniroute" "$STATE/docker.log"'
+wait_for "the router container is restarted" 'grep -q "restart omniroute" "$STATE/docker.log"'
 rm -f "$STATE/omni.down"
 
 # 4) another shift takes the front door ---------------------------------------
