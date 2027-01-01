@@ -1,0 +1,7 @@
+# Hermes Control dashboard — /monitor
+
+Mobile-first RTL dashboard. Read-only public summary uses existing D1 cached storage metadata and owner telemetry, not account-wide billing. The explicit **Test connections** button probes only already registered HTTPS quick-tunnel health paths, no credentials or inference, two requests at most per 60 seconds globally, no new scheduler. A 2xx means an HTTP response; a redirect or 401/403 indicates a reachable authentication gate; neither proves model inference. Results are redacted and bound to the current registration. Unknown/stale telemetry is never presented as healthy. If the old runner is still active, numerical metrics will be missing until revised runtime code sends them.
+
+The optional private view uses the existing BRIDGE_KEY in memory only, never in storage or URL. It exposes only queue counts and existing transition history, no prompts or credentials. Lock clears private data and export excludes it when locked. The optional 60s browser refresh only fetches cached summaries while the page is visible; it never probes origins or starts runners. Manual links open existing services and management pages; no privileged mutation buttons.
+
+New node telemetry is restricted to numerical RAM/disk availability, provider counts, timestamps and validated Git commit. No provider names, network addresses, logs, passwords or request bodies. No new Cloudflare resources, scheduling, runner-lifetime or dispatch changes.

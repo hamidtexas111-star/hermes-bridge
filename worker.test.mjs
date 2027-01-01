@@ -2,7 +2,7 @@ import test,{before,after,beforeEach} from 'node:test';
 import assert from 'node:assert/strict';
 import {Miniflare} from 'miniflare';
 import fs from 'node:fs';
-let mf,db,attempts,fail,flaky=0;
+let mf,db,attempts,fail,flaky=0,probeCalls=0;
 const sent=[];
 const KEY='k'.repeat(40);
 before(async()=>{
@@ -11,6 +11,8 @@ before(async()=>{
     outboundService:async req=>{
       const u=new URL(req.url);
       if(u.hostname!=='api.telegram.org'){
+        if(u.hostname==='probe-hermes.trycloudflare.com'){probeCalls++;assert.equal(u.pathname,'/api/status');assert.equal(req.headers.get('authorization'),null);return new Response(null,{status:401})}
+        if(u.hostname==='probe-omni.trycloudflare.com'){probeCalls++;assert.equal(u.pathname,'/api/monitoring/health');assert.equal(req.headers.get('authorization'),null);return Response.json({checks:{providers:{total:3,healthy:2,degraded:1,down:0}},secret:'must-not-leak'})}
         if(u.hostname==='demo-words.trycloudflare.com'){
           if(u.pathname.startsWith('//'))return new Response('double slash',{status:400});
           return new Response('proxied '+u.pathname+u.search,{headers:{'content-type':'text/plain'}});
@@ -26,7 +28,7 @@ before(async()=>{
   for(const s of fs.readFileSync('schema.sql','utf8').split(';'))if(s.trim())await db.prepare(s).run();
 });
 after(async()=>await mf?.dispose());
-beforeEach(async()=>{attempts=0;fail=false;await db.prepare('DELETE FROM jobs').run();await db.prepare('DELETE FROM nodes').run()});
+beforeEach(async()=>{attempts=0;fail=false;await db.prepare('DELETE FROM jobs').run();await db.prepare('DELETE FROM nodes').run();await db.prepare("DELETE FROM control WHERE k='monitor:check:v1'").run();probeCalls=0});
 async function post(route,body={},headers={authorization:'Bearer '+KEY}){
   const r=await mf.dispatchFetch('https://bridge.test/'+route,{method:'POST',headers,body:JSON.stringify(body)});
   return {code:r.status,...await r.json()};
@@ -494,4 +496,49 @@ test('release guard rolls back its unhealthy deployment but never another operat
   await assert.rejects(guardedRelease({...scenario,probe:async()=>false}),/previous deployment is not verified/);assert.equal(active,old);
   await assert.rejects(guardedRelease({...scenario,deploy:async()=>{active=other;return next}}),/changed independently/);assert.equal(active,other);assert.equal(rollbacks,1);
   active=old;assert.deepEqual(await guardedRelease({...scenario,probe:async()=>true}),{version:next,rolledBack:false});
+});
+
+import vm from 'node:vm';
+import {providerReport} from './node/stability.mjs';
+test('monitor page is mobile ready, has a nonce and syntactically valid script',async()=>{
+ const res=await mf.dispatchFetch('https://bridge.test/monitor');assert.equal(res.status,200);
+ const html=await res.text(),script=html.match(/<script nonce="([a-f0-9]+)">([\s\S]+?)<\/script>/);
+ assert.ok(script);new vm.Script(script[2]);assert.ok(res.headers.get('content-security-policy').includes("'nonce-"+script[1]+"'"));
+ assert.match(html,/OmniRoute/);assert.match(html,/تست دسترسی سرویس‌ها/);assert.match(html,/viewport/);
+ assert.ok(!html.includes('k'.repeat(40)));assert.equal(res.headers.get('cache-control'),'no-store');
+});
+test('manual path check is bounded, shared, redacted and distinct from authentication',async()=>{
+ const label='monitor-test';
+ await postNode('node/register',{url:'https://probe-hermes.trycloudflare.com',omni:'https://probe-omni.trycloudflare.com',label});
+ const [a,b]=await Promise.all([post('monitor/check'),post('monitor/check')]);
+ assert.equal(a.code,200);assert.equal(b.code,200);assert.equal(probeCalls,2);
+ const first=[a,b].find(x=>x.check?.hermes);
+ assert.equal(first.check.hermes.state,'auth_required');assert.equal(first.check.hermes.code,401);assert.equal(first.check.omni.providers.healthy,2);
+ assert.ok(!JSON.stringify(first).includes('trycloudflare.com'));assert.ok(!JSON.stringify(first).includes('must-not-leak'));assert.ok(!JSON.stringify(first).includes(label));
+ const again=await post('monitor/check');assert.equal(again.cached,true);assert.equal(probeCalls,2);
+ const h=await (await mf.dispatchFetch('https://bridge.test/system-health')).json();
+ assert.equal(h.dashboard_revision,2);assert.equal(h.private_view,false);assert.equal(h.live_check.omni.state,'reachable');assert.ok(!('queue' in h));
+ assert.equal((await post('monitor/check',{}, {Origin:'https://evil.test'})).code,403);
+ await db.prepare('UPDATE nodes SET heartbeat=0').run();assert.equal((await post('monitor/check')).code,503);
+ const stale=await (await mf.dispatchFetch('https://bridge.test/system-health')).json();assert.equal(stale.live_check,null);
+});
+test('path check will not fetch arbitrary hosts from registry',async()=>{
+ await postNode('node/register',{url:'https://example.invalid',omni:'https://example.invalid',label:'monitor-unsupported'});
+ const r=await post('monitor/check');assert.equal(r.code,200);assert.equal(r.check.hermes.state,'unsupported');assert.equal(r.check.omni.state,'unsupported');assert.equal(probeCalls,0);
+});
+test('numeric telemetry is bounded, sanitized and stale observations are not fresh',async()=>{
+ const now=Math.floor(Date.now()/1000),label='monitor-telemetry';
+ await postNode('node/register',{url:'https://demo-words.trycloudflare.com',label});
+ const payload={hermes_local:'ok',disk:'ok',memory:'ok',disk_available:1024,disk_total:2048,memory_available:512,memory_total:1024,provider_counts:{total:3,healthy:2,degraded:1,down:0,key:'never-share'},observed_at:now,profile_attempt_at:now,release:'abcdef1'};
+ await postNode('node/heartbeat',{label,diagnostics:payload});
+ let h=await (await mf.dispatchFetch('https://bridge.test/system-health')).json();
+ assert.equal(h.diagnostics.telemetry.disk.total,2048);assert.equal(h.diagnostics.telemetry.providers.total,3);assert.equal(h.diagnostics.telemetry.release,'abcdef1');assert.ok(!JSON.stringify(h).includes('never-share'));
+ await postNode('node/heartbeat',{label,diagnostics:{...payload,observed_at:now-200}});
+ h=await (await mf.dispatchFetch('https://bridge.test/system-health')).json();assert.equal(h.diagnostics.fresh,false);assert.deepEqual(h.diagnostics.telemetry,{});
+ await postNode('node/heartbeat',{label,diagnostics:{...payload,observed_at:now,disk_available:3000,release:'<script>',provider_counts:{total:2,healthy:3,degraded:0,down:0}}});
+ h=await (await mf.dispatchFetch('https://bridge.test/system-health')).json();assert.equal(h.diagnostics.telemetry.disk,null);assert.equal(h.diagnostics.telemetry.release,null);assert.equal(h.diagnostics.telemetry.providers,null);
+ const privateH=await (await mf.dispatchFetch('https://bridge.test/system-health',{headers:{authorization:'Bearer '+KEY}})).json();assert.equal(privateH.private_view,true);assert.ok(privateH.queue);
+});
+test('provider report keeps only verified numerical counts',()=>{
+ assert.deepEqual(providerReport('{"checks":{"providers":{"total":2,"healthy":1,"degraded":0,"down":1,"secret":"private"}}}'),{status:'degraded',counts:{total:2,healthy:1,degraded:0,down:1}});
 });

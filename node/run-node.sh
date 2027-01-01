@@ -934,7 +934,7 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
     # rewrite SQLite provider configuration during a live recovery.
     if health=$(curl -fsS --max-time 4 --max-filesize 65536 "http://127.0.0.1:$OMNI_PORT/api/monitoring/health" 2>/dev/null); then
       olocal=ok; omni_misses=0
-      provider_state=$(printf '%s' "$health" | node node/stability.mjs providers) || provider_state=unknown
+      provider_state=$(printf '%s' "$health" | node node/stability.mjs provider-report) || provider_state=unknown
       if panel_proxy_up; then
         panel_local_misses=0
       else
