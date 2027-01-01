@@ -61,7 +61,7 @@ async function main(){
  mkdirSync(tmpRoot,{recursive:true,mode:0o700});mkdirSync(dirname(data),{recursive:true});
  if(data===tmpRoot||data.startsWith(tmpRoot+'/')||tmpRoot.startsWith(data+'/'))throw Error('workspace must be separate');
  const key=readFileSync(join(resolve(vault),'recovery.key'));
- const client=v2client(process.env.BRIDGE_URL,process.env.BACKUP_TOKEN,key,'projects');
+ const client=v2client(process.env.BRIDGE_URL,process.env.BACKUP_TOKEN,key,'projects',fetch,resolve(vault));
  if(!await client.supported())throw Error('R2 primary workspace vault unavailable');
  const temp=mkdtempSync(join(tmpRoot,'projects-'));
  try{

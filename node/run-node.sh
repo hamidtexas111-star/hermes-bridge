@@ -5,7 +5,7 @@
 # register with the bridge -> start OmniRoute -> open the panel tunnel -> serve for
 # SHIFT_SECONDS (supervising everything) -> final backup -> exit (successor takes over).
 # All persistent state lives in Cloudflare (encrypted backups), so losing this runner at
-# any moment costs at most BACKUP_EVERY seconds of memory.
+# any moment may lose changes since the last remotely verified checkpoint.
 set -euo pipefail
 umask 077
 
@@ -19,7 +19,7 @@ export HERMES_BACKUP_OWNER="${GITHUB_RUN_ID:-local-$$}"
 RUNTIME_NETWORK=${HERMES_DOCKER_NETWORK:-hermes-runtime}
 OMNI_DATA=""   # set after the profile directory is known
 SHIFT_SECONDS=${SHIFT_SECONDS:-19200}          # 0 = forever (a real host); 5h20m on CI
-BACKUP_EVERY=${BACKUP_EVERY:-180}              # the real memory-loss bound
+BACKUP_EVERY=${BACKUP_EVERY:-180}              # target interval; verification can take longer
 HEARTBEAT_EVERY=${HEARTBEAT_EVERY:-60}
 SUPERVISE_EVERY=${SUPERVISE_EVERY:-45}         # how often the watchdog looks around
 OWNER_CHECK_EVERY=${OWNER_CHECK_EVERY:-150}
@@ -130,6 +130,7 @@ cleanup_container() {
   [[ -n "${PANEL_PROXY_PID:-}" ]] && kill "$PANEL_PROXY_PID" >/dev/null 2>&1 || true
   [[ -n "${JOB_PID:-}" ]] && kill "$JOB_PID" >/dev/null 2>&1 || true
   [[ -n "${OMNI_SAVE_PID:-}" ]] && kill "$OMNI_SAVE_PID" >/dev/null 2>&1 || true
+  [[ -n "${PERIODIC_SAVE_PID:-}" ]] && kill "$PERIODIC_SAVE_PID" >/dev/null 2>&1 || true
 }
 
 # OmniRoute keeps provider credentials and gateway keys in its SQLite store. It lives
@@ -141,10 +142,18 @@ prune_omni() {
   return 0
 }
 repair_data() {
-  # The archive only carries read-only files, so the router cannot open its SQLite
-  # store until ownership and write bits are restored.
-  chmod -R a+rwX "$OMNI_DATA" 2>/dev/null || true
-  sudo -n chown -R 0:0 "$OMNI_DATA" 2>/dev/null || true
+  # Use the image's configured UID/GID, never expose provider keys to other users.
+  local configured identity uid gid
+  configured=$(docker image inspect --format '{{.Config.User}}' "$OMNI_IMAGE") || return 1
+  if [[ -z "$configured" ]]; then uid=0; gid=0
+  else
+    identity=$(docker run --rm --network none --entrypoint sh "$OMNI_IMAGE" -c 'printf "%s:%s" "$(id -u)" "$(id -g)"') || return 1
+    [[ "$identity" =~ ^([0-9]+):([0-9]+)$ ]] || return 1
+    uid=${BASH_REMATCH[1]}; gid=${BASH_REMATCH[2]}
+  fi
+  sudo -n chown -R --no-dereference "$uid:$gid" "$OMNI_DATA" &&
+    sudo -n find -P "$OMNI_DATA" -type d -exec chmod 700 {} + &&
+    sudo -n find -P "$OMNI_DATA" -type f -exec chmod u+rw,go-rwx {} +
 }
 
 release_node() {
@@ -236,7 +245,7 @@ PY
       fi
     fi
     # The carried store is already embedded by keep_auth; here the archive is uploaded.
-    output=$(SOURCE_ZIP="$WORK/rolling.zip" node backup.mjs create --upload) || { echo "$output"; echo "::warning::backup upload failed"; return 1; }
+    output=$(SOURCE_ZIP="$WORK/rolling.zip" REMOTE_VERIFIED_ONLY=1 node backup.mjs create --upload) || { echo "$output"; echo "::warning::backup upload failed"; return 1; }
     echo "$output"
     remote_id=$(printf "%s\n" "$output" | awk '/Remote backup verified/{print $4}' | tail -1)
     if [[ -n "$fingerprint" && "$remote_id" =~ ^[0-9a-f]{64}$ ]]; then printf "%s %s\n" "$fingerprint" "$remote_id" > "$WORK/last-verified-profile"; fi
@@ -245,11 +254,20 @@ PY
     return 1
   fi
 }
+project_checkpoint() {
+  [[ "$PROJECT_STATE_WRITABLE" == 1 ]] || return 0
+  flock -w 20 "$WORK/project.lock" node node/project-state.mjs save "$PROJECT_DIR" "$VAULT" "$WORK"
+}
+periodic_data_checkpoint() {
+  project_checkpoint || echo "::warning::project checkpoint failed; retained earlier copies"
+  snapshot || echo "::warning::checkpoint not verified; retained previous remote copies"
+}
 final_backup() {
   [[ "${BACKED_UP_ON_EXIT:-0}" == 1 ]] && return 0
   echo "::group::final backup"
+  if [[ -n "${PERIODIC_SAVE_PID:-}" ]]; then wait "$PERIODIC_SAVE_PID" || true; PERIODIC_SAVE_PID=""; fi
   if declare -F omni_final_checkpoint >/dev/null; then omni_final_checkpoint || echo "::warning::independent router checkpoint not verified; earlier copies retained"; fi
-  if [[ "$PROJECT_STATE_WRITABLE" == 1 ]]; then node node/project-state.mjs save "$PROJECT_DIR" "$VAULT" "$WORK" || echo "::warning::project checkpoint failed; retained earlier copies"; fi
+  project_checkpoint || echo "::warning::project checkpoint failed; retained earlier copies"
   if ! snapshot; then
     echo "::error::final backup not verified; retained remote snapshots remain intact"
     echo "::endgroup::"
@@ -352,13 +370,16 @@ if [[ -d "$PROFILE/omniroute-data" && ! -e "$OMNI_DATA" ]]; then
   mv "$PROFILE/omniroute-data" "$OMNI_DATA" || { echo "::error::could not preserve legacy router directory"; exit 1; }
 fi
 # Independent project files are recovered before the process can modify them.
+export HERMES_PROJECT_CHECKPOINT_READY=0
 if node node/project-state.mjs restore "$PROJECT_DIR" "$VAULT" "$WORK"; then
   PROJECT_STATE_WRITABLE=1
   PROJECT_MOUNT_MODE=""
+  export HERMES_PROJECT_CHECKPOINT_READY=1
 else
   echo "::warning::project vault not verified; no project backups will be overwritten"
   mkdir -p "$PROJECT_DIR"
 fi
+export HERMES_PROJECT_DIR="$PROJECT_DIR" BACKUP_DIR="$VAULT"
 # hermes import --keep-host keeps this machine's host config, which is what we want for
 # the listener and the tunnel, but it also drops the archived model/provider setup. The
 # router entry and the model choice are the part of a profile that makes the agent work,
@@ -547,7 +568,7 @@ start_gateway() {
     -e HERMES_UID="$(id -u)" -e HERMES_GID="$(id -g)" \
     -e API_SERVER_HOST=0.0.0.0 \
     -p 127.0.0.1:9120:9120 -p 127.0.0.1:8642:8642 \
-    -v "$PROFILE:/opt/data" -v "$PROJECT_DIR:/workspace$PROJECT_MOUNT_MODE" -e HERMES_PROJECT_DIR=/workspace --shm-size=1g "$IMAGE" gateway run >/dev/null
+    -v "$PROFILE:/opt/data" -v "$PROJECT_DIR:/workspace$PROJECT_MOUNT_MODE" -e HERMES_PROJECT_DIR=/workspace -e TERMINAL_CWD=/workspace --shm-size=1g "$IMAGE" gateway run >/dev/null
 }
 start_gateway
 for i in $(seq 1 60); do
@@ -807,8 +828,12 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
   if (( SECONDS >= next_backup )); then
     echo "periodic backup"
     start_omni_checkpoint
-    if [[ "$PROJECT_STATE_WRITABLE" == 1 ]]; then node node/project-state.mjs save "$PROJECT_DIR" "$VAULT" "$WORK" || echo "::warning::project checkpoint failed; retained earlier copies"; fi
-    snapshot || echo "::warning::checkpoint not verified; retaining previous remote copies"
+    if [[ -z "${PERIODIC_SAVE_PID:-}" ]] || ! kill -0 "$PERIODIC_SAVE_PID" 2>/dev/null; then
+      [[ -z "${PERIODIC_SAVE_PID:-}" ]] || wait "$PERIODIC_SAVE_PID" || true
+      periodic_data_checkpoint & PERIODIC_SAVE_PID=$!
+    else
+      echo "::notice::previous data checkpoint is still running"
+    fi
     next_backup=$((SECONDS+BACKUP_EVERY))
   fi
   if (( SECONDS >= next_supervise )); then

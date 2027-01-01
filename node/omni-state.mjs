@@ -31,7 +31,7 @@ function settings(vault){
   }
   const list=async()=>{const r=await (await call()).json();if(!Array.isArray(r))throw Error('invalid manifest');return r.filter(x=>/^[a-f0-9]{64}$/.test(x.id)&&Number.isSafeInteger(x.bytes)&&x.bytes>=33&&x.bytes<=MAX).sort((a,b)=>b.created-a.created)};
   const get=async(item)=>{const response=await call('/'+item.id);const packet=Buffer.from(await response.arrayBuffer());if(packet.length!==item.bytes||hash(packet)!==item.id)throw Error('router archive integrity');return openArchive(packet,key)};
-  const primary=v2client(url.origin,token,key,'omni');
+  const primary=v2client(url.origin,token,key,'omni',fetch,vault);
   return {key,call,list,get,primary};
 }
 async function save(data,vault,work){

@@ -355,3 +355,52 @@ test('R2 mirror is encrypted, independently recoverable and quota-bounded',async
     assert.equal((await bucket.list()).objects.length,2,'write cap blocks a new R2 object; D1 still works');
   }finally{await isolated.dispose()}
 });
+
+test('durable stages resume from the last committed output; legacy clients cannot accidentally execute them',async()=>{
+  const data={requestId:'synthetic-task-0001',steps:[{prompt:'First step',replaySafe:true},{prompt:'Second step',replaySafe:true}]};
+  const r=await post('task-submit',data);assert.equal(r.code,200);assert.ok(r.id<0);
+  assert.equal((await post('task-submit',data)).id,r.id);
+  assert.equal((await post('task-submit',{...data,steps:['different']})).code,409);
+  assert.equal(await claim(),null);
+  const prompts=[];
+  const model=async prompt=>{prompts.push(prompt);return 'completed '+prompts.length;};
+  assert.equal(await processOne(post,model),'checkpointed');
+  const status=await post('task-status',{id:r.id});assert.equal(status.completed,1);assert.deepEqual(status.results,['completed 1']);
+  const claimed=(await post('claim',{protocol:2})).job;assert.equal(claimed.step,1);
+  assert.ok((await post('stage-start',{...claimed,step:1})).ok);
+  await expire();
+  assert.equal(await processOne(post,model),'done');
+  assert.match(prompts[1],/completed 1/);
+  const done=await post('task-status',{id:r.id});assert.equal(done.state,'done');assert.equal(done.completed,2);
+  assert.equal(prompts.filter(p=>p.includes('CURRENT STEP 1/2')).length,1);assert.equal(attempts,0);
+});
+test('ambiguous tool stage pauses instead of replaying; explicit owner confirmation can resume',async()=>{
+  const {id}=await post('task-submit',{requestId:'synthetic-task-0002',steps:['do a non-idempotent step']});
+  const j=(await post('claim',{protocol:2})).job;
+  assert.ok((await post('stage-start',{...j,step:0})).ok);
+  await expire();
+  assert.equal((await post('claim',{protocol:2})).job,null);
+  assert.equal((await post('task-status',{id})).state,'verify');
+  assert.equal((await post('task-resume',{id})).code,409);
+  assert.equal((await post('task-resume',{id,confirmReplay:true})).state,'queued');
+  assert.equal(await processOne(post,async()=> 'verified result'),'done');
+});
+test('explicit replay-safe stage failures back off, and final checkpoint is never recomputed',async()=>{
+  const {id}=await post('task-submit',{requestId:'synthetic-task-0003',steps:[{prompt:'summarize',replaySafe:true}]});
+  let calls=0;
+  assert.equal(await processOne(post,async()=>{calls++;throw Error('temporary');}),'queued');
+  assert.equal((await post('claim',{protocol:2})).job,null);
+  await db.prepare('UPDATE jobs SET until_ts=0 WHERE id=?').bind(id).run();
+  const interruption=async(path,b)=>{if(path==='finish'||path==='stage-fail')throw Error('crash');return post(path,b)};
+  await assert.rejects(processOne(interruption,async()=>{calls++;return 'saved summary'}));
+  await expire();
+  assert.equal(await processOne(post,async()=>{throw Error('must not recompute');}),'done');
+  assert.equal(calls,2);
+  assert.equal((await post('task-status',{id})).answer,'[1] saved summary');
+});
+test('owner Telegram step command creates a durable task, while other clients cannot claim it',async()=>{
+  const r=await post('telegram',{update_id:17,message:{text:'/steps\nfirst\nretry: second',from:{id:20},chat:{id:20,type:'private'}}},{'X-Telegram-Bot-Api-Secret-Token':'hook'});
+  assert.ok(r.ok);assert.equal(await claim(),null);
+  const job=(await post('claim',{protocol:2})).job;assert.equal(job.id,17);
+  assert.ok(job.prompt.includes('"replaySafe":true'));
+});

@@ -1,7 +1,6 @@
 import {execFileSync} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
-import {join} from 'node:path';
 
 // OmniRoute stores provider egress proxies by host/port. A proxy that lives on
 // 127.0.0.1 was written for a machine where the router shared a network
@@ -64,10 +63,7 @@ export function healRouterProxies(dataDir, {run = execFileSync} = {}) {
     return JSON.parse(run('python3', py, {encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore']}));
   } catch {
     // Router files are owned by root once the container has booted once.
-    run('sudo', ['-n', 'python3', ...py], {encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore']});
-    run('sudo', ['-n', 'chown', '-R', String(process.getuid()) + ':' + String(process.getgid()), join(String(dataDir), 'storage.sqlite')],
-      {stdio: 'ignore', timeout: 60000});
-    return JSON.parse(run('python3', py, {encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore']}));
+    return JSON.parse(run('sudo', ['-n', 'python3', ...py], {encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'ignore']}));
   }
 }
 

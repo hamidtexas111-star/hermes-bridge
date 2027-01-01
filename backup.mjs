@@ -104,7 +104,7 @@ async function main(){
   const remote=async()=>{
     if(process.env.BACKUP_TOKEN===process.env.BRIDGE_KEY)throw Error('independent tokens required');
     const legacy=storeClient(process.env.BRIDGE_URL,process.env.BACKUP_TOKEN);
-    const primary=v2client(process.env.BRIDGE_URL,process.env.BACKUP_TOKEN,key,'hermes');
+    const primary=v2client(process.env.BRIDGE_URL,process.env.BACKUP_TOKEN,key,'hermes',fetch,dir);
     const enabled=await primary.supported();
     const list=async()=>{
       if(!enabled)return legacy.list();
@@ -140,7 +140,7 @@ async function main(){
       if(!openArchive(readFileSync(dst+'.partial'),key).equals(plain))throw Error('write failed');
       renameSync(dst+'.partial',dst);
       console.log('Local encrypted backup verified',id);
-      if(arg==='--upload')console.log('Remote backup verified',await (await remote()).upload(encrypted));
+      if(arg==='--upload'){console.log('Remote backup verified',await (await remote()).upload(encrypted));if(process.env.REMOTE_VERIFIED_ONLY==='1'&&process.env.SOURCE_ZIP)rmSync(dst,{force:true});}
     }finally{rmSync(tmp,{recursive:true,force:true})}
     return;
   }

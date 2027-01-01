@@ -15,7 +15,8 @@ test('R2-primary incremental recovery, staged writes, independent namespaces and
  assert.ok(saved.uploaded>1);
  const first=(await client.list())[0];assert.deepEqual(await client.recover(first),original);
  const changed=Buffer.from(original);changed[100]=changed[100]^0x55;
- const saved2=await client.save(changed);assert.ok(saved2.uploaded>0);assert.ok(saved2.reused>0);
+ const saved2=await client.save(changed);assert.ok(saved2.uploaded>0);assert.ok(saved2.reused>0);assert.equal(saved2.checked,saved2.uploaded);
+ const unchanged=await client.save(changed);assert.equal(unchanged.checked,0);assert.equal(unchanged.uploaded,0);
  assert.deepEqual(await client.recover((await client.list())[0]),changed);
  const omni=v2client('https://bridge.test',token,key,'omni',call);
  const data=Buffer.from('isolated router data');await omni.save(data);
@@ -23,6 +24,11 @@ test('R2-primary incremental recovery, staged writes, independent namespaces and
  const projects=v2client('https://bridge.test',token,key,'projects',call);await projects.save(Buffer.from('project file'));
  assert.equal((await projects.list()).length,1);
  assert.equal((await client.list()).length,2);
+ const bucket=await mf.getR2Bucket('VAULT');assert.ok(!(await bucket.list()).objects.some(x=>x.key.startsWith('vault-v2/quota/')));
+ const health=await (await mf.dispatchFetch('https://bridge.test/r2-health')).json();assert.ok(health.v2_referenced_bytes>original.length);assert.equal(health.accounting_version,3);
+ const full=await (await mf.dispatchFetch('https://bridge.test/vault-v2/health?inventory=1',{headers:{authorization:'Bearer '+token}})).json();assert.ok(full.physical.complete&&full.physical.bytes>=health.v2_referenced_bytes);
+ const month=new Date().toISOString().slice(0,7);await db.prepare('INSERT OR REPLACE INTO control(k,v) VALUES(?,?)').bind('v2:budget:'+month+':read','1800000').run();
+ await assert.rejects(client.save(changed),/429/);assert.deepEqual(await client.recover((await client.list())[0]),changed);
  // Simulate loss of D1 metadata, and confirm R2 is enough for all committed reads.
  await db.prepare('DROP TABLE control').run();await db.prepare('DROP TABLE nodes').run();
  assert.deepEqual(await client.recover((await client.list())[0]),changed);
