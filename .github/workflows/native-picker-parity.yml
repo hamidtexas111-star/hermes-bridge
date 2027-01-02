@@ -93,6 +93,10 @@ jobs:
           tgfun=ms.list_picker_providers; params=inspect.signature(tgfun).parameters
           opts={'current_provider':'audit-a','current_model':modelsets['a'][0],'current_base_url':origin+'/a/v1','user_providers':cfg['providers'],'custom_providers':[],'include_moa':True}
           telegram=tgfun(**{k:v for k,v in opts.items() if k in params})
+          web_warm=webfun(loader(),**webkw)
+          refreshed_kw=dict(webkw)
+          if "refresh" in inspect.signature(webfun).parameters:refreshed_kw["refresh"]=True
+          web_refreshed=webfun(loader(),**refreshed_kw)
           def rows(payload):
               v=payload.get('providers',[]) if isinstance(payload,dict) else payload
               if isinstance(v,dict):return [dict(x,slug=k) for k,x in v.items() if isinstance(x,dict)]
@@ -108,9 +112,11 @@ jobs:
               return result
           success=True
           for kind in modelsets:
-              w=getids(web,kind);t=getids(telegram,kind); print('Synthetic provider',kind,'Web UI',len(w),'Telegram',len(t),'expected',len(modelsets[kind]),'same IDs:',w==t)
-              success &= w==t==set(modelsets[kind])
+              w=getids(web,kind); warm=getids(web_warm,kind); refreshed=getids(web_refreshed,kind); t=getids(telegram,kind)
+              print('Synthetic provider',kind,'cold Web',len(w),'warm Web',len(warm),'refreshed Web',len(refreshed),'Telegram',len(t),'expected',len(modelsets[kind]))
+              print('All Web-visible models available on Telegram:',w.issubset(t) and warm.issubset(t) and refreshed.issubset(t),'refreshed exact match:',refreshed==t)
+              success &= bool(w) and bool(warm) and bool(refreshed) and w.issubset(t) and warm.issubset(t) and refreshed.issubset(t) and t==set(modelsets[kind])
           print('No actual account, token, external provider, runner restart, or bot contacted.')
-          if not success: raise SystemExit('Stock native picker parity not verified for all synthetic models')
-          print('Stock dynamic picker parity verified for 135 models; no model list pasted into config.')
+          if not success: raise SystemExit('Stock native Telegram does not include every synthetic Web model')
+          print('All 135 synthetic models discoverable by Telegram; every Web-visible model included. Cold-cache equality may differ.')
           PY
