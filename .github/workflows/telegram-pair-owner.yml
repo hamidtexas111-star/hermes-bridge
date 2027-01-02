@@ -1,0 +1,125 @@
+name: Approve native Telegram owner
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/telegram-pair-owner.yml']
+permissions:
+  contents: read
+concurrency:
+  group: native-telegram-owner-pairing
+  cancel-in-progress: false
+jobs:
+  approve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24'
+      - name: Approve the exact owner code through Hermes native pairing
+        env:
+          PASSWORD: ${{ secrets.HERMES_WEBAPP_PASSWORD }}
+          PAIR_CODE: ${{ secrets.TELEGRAM_PAIRING_CODE }}
+        run: |
+          umask 077
+          python3 -I - <<'PY'
+          import os, re, json, urllib.request as u, urllib.error as e, http.cookiejar
+          from pathlib import Path
+          origin='https://hermes-bridge-1518610599.designhamid53.workers.dev'
+          code=os.environ.get('PAIR_CODE','').strip()
+          if not re.fullmatch(r'[A-Z0-9]{6,12}',code): raise SystemExit('Missing or invalid temporary pairing code')
+          class NoRedirect(u.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          cli=u.build_opener(u.HTTPCookieProcessor(http.cookiejar.CookieJar()),NoRedirect())
+          def req(path,body=None):
+              h={'Accept':'application/json','Origin':origin,'Referer':origin+'/','Content-Type':'application/json','User-Agent':'HermesNativePairing/1.0'}
+              try:
+                  with cli.open(u.Request(origin+path,headers=h,data=None if body is None else json.dumps(body).encode()),timeout=25) as r:
+                      try: return r.status,json.loads(r.read(2_000_000))
+                      except Exception: return r.status,{}
+              except e.HTTPError as err: return err.code,{}
+              except Exception: return 0,{}
+          def rows(x):
+              if isinstance(x,dict):
+                  yield x
+                  for v in x.values(): yield from rows(v)
+              elif isinstance(x,list):
+                  for v in x: yield from rows(v)
+          def uid(x):
+              if isinstance(x,dict):
+                  for k in ('user_id','sender_id','telegram_id','chat_id','id'):
+                      v=x.get(k)
+                      if re.fullmatch(r'[0-9]{3,20}',str(v)): return str(v)
+              return None
+          status,_=req('/auth/password-login',{'provider':'basic','username':'admin','password':os.environ['PASSWORD']})
+          if status not in (200,201,204,302,303): raise SystemExit('Native login did not succeed')
+          status,before=req('/api/pairing?profile=default')
+          if status!=200: raise SystemExit('Native pairing listing unavailable: '+str(status))
+          match=next((x for x in rows(before) if x.get('code')==code or x.get('pairing_code')==code),None)
+          owner=uid(match)
+          print('Native pairing listing available; exact pending code found:',bool(match),flush=True)
+          status,result=req('/api/pairing/approve?profile=default',{'platform':'telegram','code':code})
+          if status not in (200,201,204) or (isinstance(result,dict) and (result.get('ok') is False or result.get('success') is False or result.get('error'))): raise SystemExit('Native approval failed HTTP '+str(status))
+          owner=owner or next((uid(x) for x in rows(result) if uid(x)),None)
+          print('Native Telegram owner approval accepted.',flush=True)
+          status,after=req('/api/pairing?profile=default')
+          if status!=200: raise SystemExit('Approval accepted; readback unavailable')
+          if any(x.get('code')==code or x.get('pairing_code')==code for x in rows(after)): raise SystemExit('Pairing code still pending')
+          print('Verification: exact pairing code is no longer pending.',flush=True)
+          approved=after.get('approved',after.get('approved_users',[])) if isinstance(after,dict) else []
+          candidates=[x for x in rows(approved) if x.get('platform')=='telegram' or (owner and uid(x)==owner)]
+          owner=owner or next((uid(x) for x in candidates if uid(x)),None)
+          print('Native approved Telegram account present:',bool(candidates),flush=True)
+          if owner:
+              p=Path(os.environ['RUNNER_TEMP'])/'telegram-owner-id'; p.write_text(owner); p.chmod(0o600)
+          PY
+      - name: Verify the approved owner is in a newer authenticated R2 checkpoint
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          RECOVERY_KEY: ${{ secrets.RECOVERY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          node --input-type=module <<'JS'
+          import {v2client} from './vault-client.mjs';
+          import {writeFileSync,readFileSync,existsSync,unlinkSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          const idFile=process.env.RUNNER_TEMP+'/telegram-owner-id';
+          if(!existsSync(idFile)){console.log('Native approval succeeded; owner ID unavailable for exact checkpoint assertion.');process.exit(0)}
+          const read=(url,o)=>{if((o.method||'GET')!=='GET')throw Error('Read only');return fetch(url,o)};
+          const c=v2client('https://hermes-bridge-1518610599.designhamid53.workers.dev',process.env.BACKUP_TOKEN,Buffer.from(process.env.RECOVERY_KEY,'hex'),'runtime',read);
+          let last='';
+          try{
+            for(let i=0;i<8;i++){
+              const row=(await c.list())[0];if(!row)throw Error('No recovery state');
+              if(row.id!==last){
+                last=row.id;
+                const file=process.env.RUNNER_TEMP+'/telegram-pair-check.zip';
+                writeFileSync(file,await c.recover(row),{mode:0o600});
+                const p=spawnSync('python3',['-I','-c',String.raw`
+          import os,sys,zipfile,re
+          owner=open(sys.argv[2]).read().strip().encode()
+          matched=False
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              for name in z.namelist():
+                  n=name.lower()
+                  if not n.startswith('profile/') or not ('pair' in n or 'approved' in n) or 'pending' in n or name.endswith('/'): continue
+                  if z.getinfo(name).file_size>2000000: continue
+                  raw=z.read(name)
+                  if re.search(rb'(?<![0-9])'+re.escape(owner)+rb'(?![0-9])',raw) and ('approv' in n or 'telegram' in n or b'approved' in raw): matched=True
+          print('Authenticated R2 checkpoint contains approved Telegram owner:',matched,flush=True)
+          raise SystemExit(0 if matched else 2)
+          `,file,idFile],{stdio:'inherit',env:{...process.env,BACKUP_TOKEN:'',RECOVERY_KEY:''}});
+                unlinkSync(file);
+                if(p.status===0)process.exit(0);
+                if(p.status!==2)throw Error('Checkpoint verifier failed');
+              }
+              if(i<7)await new Promise(r=>setTimeout(r,30000));
+            }
+            throw Error('Native approval accepted but a matching R2 checkpoint has not yet been verified');
+          }finally{if(existsSync(idFile))unlinkSync(idFile)}
+          JS
