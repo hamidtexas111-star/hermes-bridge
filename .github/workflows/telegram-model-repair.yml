@@ -1,0 +1,116 @@
+name: Repair native Telegram models
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/telegram-model-repair.yml]
+permissions:
+  contents: read
+concurrency:
+  group: telegram-native-model-repair
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      HERMES_PASSWORD: ${{ secrets.HERMES_WEBAPP_PASSWORD }}
+      ROUTER_KEY: ${{ secrets.OMNI_GATEWAY_KEY }}
+      REGISTERED_ROUTER_KEY: ${{ secrets.HERMES_PROVIDER_OMNI_CFB12585_API_KEY }}
+    steps:
+      - name: Repair default provider and verify native catalog
+        shell: bash
+        run: |
+          python3 -u - <<'PY'
+          import os, json, time, urllib.request as u, urllib.error as e, http.cookiejar
+          origin = 'https://hermes-bridge-1518610599.designhamid53.workers.dev'
+          internal = 'http://omniroute:20128/v1'
+          class NoRedirect(u.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          cli = u.build_opener(u.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirect())
+          def req(path, data=None, method=None):
+              headers = {'Accept':'application/json','Content-Type':'application/json','Origin':origin,'Referer':origin+'/','User-Agent':'HermesNativeRepair/1.0'}
+              try:
+                  with cli.open(u.Request(origin+path, data=None if data is None else json.dumps(data).encode(),headers=headers,method=method),timeout=45) as r:
+                      try: return r.status,json.loads(r.read())
+                      except (ValueError,TypeError): return r.status,{}
+              except e.HTTPError as ex: return ex.code,{}
+              except (OSError,TimeoutError): return 0,{}
+          def login():
+              s,_=req('/auth/password-login',{'provider':'basic','username':'admin','password':os.environ['HERMES_PASSWORD']})
+              if s not in (200, 201, 302, 303, 307): raise SystemExit('Native login failed: '+str(s))
+          def required(path,data=None,method=None):
+              s,d=req(path,data,method)
+              print(method or ('POST' if data is not None else 'GET'),path.split('?')[0],s)
+              if s not in (200,201,202,204): raise SystemExit('Native API failed: '+path.split('?')[0])
+              return d
+          def config():
+              d=required('/api/config?profile=default'); return d.get('config',d)
+          def patch(d): return required('/api/config?profile=default',{'config':d},'PUT')
+          def catalog():
+              return required('/api/model/options?profile=default&refresh=1')
+          def rows(d):
+              v=d.get('providers',[])
+              if isinstance(v,dict): return [dict(x,id=k) for k,x in v.items() if isinstance(x,dict)]
+              return [x for x in v if isinstance(x,dict)] if isinstance(v,list) else []
+          def ids(p):
+              m=p.get('models',[])
+              if isinstance(m,dict): return list(m)
+              return list(dict.fromkeys(x if isinstance(x,str) else x.get('id') or x.get('model') or x.get('name') for x in m if isinstance(x,(dict,str)))) if isinstance(m,list) else []
+          def match(d,slug):
+              for p in rows(d):
+                  ident=str(p.get('id') or p.get('slug') or p.get('provider') or p.get('name') or '')
+                  label=str(p.get('label') or p.get('name') or '')
+                  if ident.lower() in (slug.lower(),'custom:'+slug.lower()) or label.lower()=='omniroute':
+                      return ident, [x for x in ids(p) if isinstance(x,str) and x]
+              return slug,[]
+          def restart():
+              s,_=req('/api/gateway/restart',{}); print('Native Gateway restart:',s)
+              if s not in (200,201,202,204): raise SystemExit('Gateway restart rejected')
+              for _ in range(12):
+                  time.sleep(5)
+                  s,d=req('/api/model/options?profile=default&refresh=1')
+                  if s==200: return d
+                  if s==401: login()
+              raise SystemExit('Gateway did not return')
+          login()
+          c=config(); ps=c.get('providers') or {}
+          if not isinstance(ps,dict): raise SystemExit('Provider config is not mapping; not changing it')
+          current=c.get('model') or {}; print('Existing configured provider count:',len(ps))
+          slug=next((k for k,v in ps.items() if isinstance(v,dict) and any('omniroute:20128' in str(v.get(a,'')) for a in ('api','base_url','url'))),None)
+          if not slug: slug=next((k for k in ('omni','omniroute','hermes-omni') if k not in ps),None)
+          if not slug: raise SystemExit('No safe provider slug')
+          existing=ps.get(slug,{})
+          key=os.environ.get('REGISTERED_ROUTER_KEY') or os.environ.get('ROUTER_KEY')
+          if not key: raise SystemExit('No existing OmniRoute credential in repository secrets')
+          envname='HERMES_PROVIDER_OMNI_CFB12585_API_KEY' if os.environ.get('REGISTERED_ROUTER_KEY') else 'OMNI_GATEWAY_KEY'
+          s,_=req('/api/env?profile=default',{'key':envname,'value':key},'PUT'); print('Native provider credential configuration:',s)
+          if s not in (200,201,202,204): raise SystemExit('Native credential write rejected; no provider changes')
+          entry=dict(existing)
+          entry.update({'name':'OmniRoute','api':internal,'base_url':internal,'key_env':envname,'transport':'chat_completions','enabled':True,'discover_models':True})
+          patch({'providers':{slug:entry}})
+          d=catalog(); ident,models=match(d,slug)
+          if not models: d=restart(); ident,models=match(d,slug)
+          print('Discovered provider rows:',len(rows(d)),'OmniRoute models:',len(models))
+          if not models:
+              print('Native catalog shape:',sorted(d.keys()),'row fields:',sorted(rows(d)[0].keys()) if rows(d) else [])
+              raise SystemExit('No live model IDs discovered; refusing guessed default')
+          preferred=[existing.get('default_model'),current.get('default') if isinstance(current,dict) else None,'auto/smart','smart','auto']
+          candidate=next((m for m in preferred if m in models),None)
+          if not candidate:
+              candidate=next((m for m in models if m.startswith(('auto/','combo/'))),None)
+          if not candidate: raise SystemExit('Live catalog has no verified existing default or router combo; no arbitrary default selected')
+          old=existing.get('models') or {}; old=old if isinstance(old,dict) else {}
+          patch({'providers':{slug:{'models':{m:old.get(m,{}) for m in models},'default_model':candidate,'discover_models':True}}})
+          s,_=req('/api/model/set?profile=default',{'scope':'main','provider':ident,'model':candidate}); print('Global native model set:',s)
+          if s not in (200,201,202,204):
+              s,_=req('/api/model/set?profile=default',{'scope':'main','provider':slug,'model':candidate}); print('Native slug model set:',s)
+          if s not in (200,201,202,204): raise SystemExit('Native model selection failed')
+          c=config(); m=c.get('model') or {}; print('Verified default model:',m.get('default') if isinstance(m,dict) else str(m),'provider:',m.get('provider') if isinstance(m,dict) else '')
+          d=restart(); ident,verified=match(d,slug)
+          print('Post-restart available provider rows:',len(rows(d)),'OmniRoute models:',len(verified))
+          if candidate not in verified: raise SystemExit('Selected model missing after restart')
+          s,_=req('/api/messaging/platforms/telegram/test?profile=default',{}); print('Telegram native adapter check:',s)
+          if s not in (200,201,202,204): raise SystemExit('Telegram adapter test failed')
+          print('Native default and model discovery verified; named profiles untouched.')
+          PY
