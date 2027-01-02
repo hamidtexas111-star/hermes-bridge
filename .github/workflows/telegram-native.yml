@@ -68,10 +68,16 @@ jobs:
               if str(g.get('value','')).lower() not in ('false','0','no','off'): raise SystemExit('Existing global allow-all requires review')
           elif isinstance(g,str) and g.lower() in ('true','1','yes','on'): raise SystemExit('Existing global allow-all requires review')
           # Native channel configuration; preserve the owner's existing allowlist and pairing records.
-          check('/api/messaging/platforms/telegram?profile=default', {'enabled':True,'env':{'TELEGRAM_BOT_TOKEN':token},'clear_env':['TELEGRAM_ALLOW_ALL_USERS']}, 'PUT')
-          d=check('/api/messaging/platforms/telegram/test?profile=default',{})
+          check('/api/env?profile=default', {'key':'TELEGRAM_BOT_TOKEN','value':token}, 'PUT')
+          toggle=env.get('TELEGRAM_ALLOW_ALL_USERS',{})
+          if isinstance(toggle,dict) and (toggle.get('is_set') or toggle.get('set') or toggle.get('configured')):
+              check('/api/env?profile=default',{'key':'TELEGRAM_ALLOW_ALL_USERS'},'DELETE')
+          check('/api/config?profile=default', {'config':{'platforms':{'telegram':{'enabled':True}}}}, 'PUT')
+          code,d=req('/api/messaging/platforms/telegram/test?profile=default',{})
+          print('Native adapter test status:',code,flush=True)
           def connected(d):
-              return isinstance(d,dict) and (d.get('connected') is True or d.get('status')=='connected' or d.get('state')=='connected')
+              if not isinstance(d,dict): return False
+              return d.get('connected') is True or d.get('status')=='connected' or d.get('state')=='connected' or any(connected(d.get(k)) for k in ('telegram','platform','result','data'))
           if not connected(d):
               code,_=req('/api/gateway/restart',{})
               print('Native gateway restart request:',code,flush=True)
@@ -82,6 +88,9 @@ jobs:
                   if code==401:
                       login(); continue
                   if code==200 and connected(d): break
+                  code,s=req('/api/status')
+                  if code==200 and isinstance(s,dict) and connected(s.get('platforms',{})): break
+                  if i%4==0: print('Checking live adapter:',code,flush=True)
               else: raise SystemExit('Native Telegram saved, but live adapter connection is not yet verified')
           print('Native Telegram adapter connected: @'+name,flush=True)
           c,pair=req('/api/pairing?profile=default')
