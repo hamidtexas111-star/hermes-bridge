@@ -1,0 +1,116 @@
+name: Native Web and Telegram picker parity (synthetic only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/native-picker-parity.yml, node/run-node.sh]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Validate bounded metadata-only checkpoint trigger
+        run: |
+          bash -n node/run-node.sh
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'rm -rf -- "$temp"' EXIT
+          PROFILE="$temp"
+          source <(sed -n '/^native_state_stamp() {/,/^snapshot() {/p' node/run-node.sh | head -n -1)
+          a=$(native_state_stamp)
+          mkdir -p "$PROFILE/shared"
+          printf 'synthetic-only' > "$PROFILE/shared/nous_auth.json"
+          b=$(native_state_stamp)
+          [[ "$a" != "$b" && "$b" == "$(native_state_stamp)" ]]
+          printf 'synthetic-rotation' > "$PROFILE/shared/nous_auth.json"
+          c=$(native_state_stamp)
+          [[ "$b" != "$c" ]]
+          mkdir -p "$PROFILE/profiles/test"
+          touch "$PROFILE/profiles/test/config.yaml"
+          [[ "$c" != "$(native_state_stamp)" ]]
+          echo 'Synthetic login, rotation, new profile and unchanged state detected correctly.'
+      - name: Compare stock native pickers on a private synthetic model catalog
+        run: |
+          set -euo pipefail
+          image=$(sed -n 's/^  HERMES_IMAGE: //p' .github/workflows/node.yml | head -1)
+          [[ "$image" =~ ^nousresearch/hermes-agent@sha256:[a-f0-9]{64}$ ]] || exit 1
+          docker pull --quiet "$image"
+          docker run --rm -i --network none --log-driver none --entrypoint python -e HERMES_HOME=/tmp/hermes-picker-fixture -e HOME=/tmp/hermes-picker-fixture/home "$image" - <<'PY'
+          import os,ast,inspect,importlib,pathlib,json,threading
+          from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+          root=pathlib.Path(os.environ['HERMES_HOME']); root.mkdir(parents=True,exist_ok=True); (root/'home').mkdir(exist_ok=True)
+          modelsets={'a':[f'audit-a-{i:03d}' for i in range(128)],'b':[f'audit-b-{i:03d}' for i in range(7)]}
+          class Handler(BaseHTTPRequestHandler):
+              def log_message(self,*a): pass
+              def do_GET(self):
+                  kind='a' if self.path.startswith('/a/') else 'b' if self.path.startswith('/b/') else None
+                  if not kind or '/models' not in self.path: self.send_error(404); return
+                  data=json.dumps({'object':'list','data':[{'id':m,'object':'model','created':0,'owned_by':'synthetic'} for m in modelsets[kind]]}).encode()
+                  self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+          server=ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
+          origin=f'http://127.0.0.1:{server.server_port}'
+          cfg={'model':{'provider':'audit-a','default':modelsets['a'][0],'base_url':origin+'/a/v1','api_mode':'chat_completions'},'nous':{'guest':False},'providers':{}}
+          for kind in modelsets:
+              cfg['providers']['audit-'+kind]={'name':'Audit '+kind,'api':origin+'/'+kind+'/v1','base_url':origin+'/'+kind+'/v1','api_key':'synthetic-only-not-a-real-credential','transport':'chat_completions','enabled':True,'discover_models':True,'default_model':modelsets[kind][0]}
+          (root/'config.yaml').write_text(json.dumps(cfg))
+          import hermes_cli.inventory as inv
+          try: import hermes_cli.model_switch_providers as ms
+          except ImportError: import hermes_cli.model_switch as ms
+          base=pathlib.Path(inspect.getfile(inv)).parent.parent
+          calls={'list_picker_providers','list_authenticated_providers','build_models_payload','build_model_options_payload','send_model_picker'}
+          for path in [base/'gateway'/'slash_commands_model.py',base/'gateway'/'slash_commands.py',base/'gateway'/'run.py',base/'hermes_cli'/'web_routers'/'models.py',base/'hermes_cli'/'inventory.py']:
+              if not path.is_file(): continue
+              tree=ast.parse(path.read_text())
+              for fun in ast.walk(tree):
+                  if not isinstance(fun,(ast.FunctionDef,ast.AsyncFunctionDef)): continue
+                  if 'model' not in fun.name and 'picker' not in fun.name: continue
+                  for call in ast.walk(fun):
+                      if not isinstance(call,ast.Call): continue
+                      name=call.func.id if isinstance(call.func,ast.Name) else call.func.attr if isinstance(call.func,ast.Attribute) else ''
+                      if name in calls or (isinstance(call.func,ast.Attribute) and call.func.attr=='to_thread' and any(isinstance(x,ast.Name) and x.id in calls for x in call.args)):
+                          maxarg=next((ast.unparse(k.value) for k in call.keywords if k.arg=='max_models'),'native default')
+                          print(path.name,fun.name,'->',name,'max_models:',maxarg)
+                  for d in ast.walk(fun):
+                      if isinstance(d,ast.Dict):
+                          for k,v in zip(d.keys,d.values):
+                              if isinstance(k,ast.Constant) and k.value=='max_models':print(path.name,fun.name,'listing max_models:',ast.unparse(v))
+          loader=getattr(inv,'load_picker_context',None)
+          if loader is None:
+              for mod in (ms,importlib.import_module('hermes_cli.model_switch')):
+                  loader=getattr(mod,'load_picker_context',None)
+                  if loader:break
+          if not loader: raise SystemExit('Native context loader not found')
+          ctx=loader()
+          webfun=inv.build_model_options_payload; webkw={}
+          if 'include_unconfigured' in inspect.signature(webfun).parameters:webkw['include_unconfigured']=False
+          if 'explicit_only' in inspect.signature(webfun).parameters:webkw['explicit_only']=True
+          web=webfun(ctx,**webkw)
+          tgfun=ms.list_picker_providers; params=inspect.signature(tgfun).parameters
+          opts={'current_provider':'audit-a','current_model':modelsets['a'][0],'current_base_url':origin+'/a/v1','user_providers':cfg['providers'],'custom_providers':[],'include_moa':True}
+          telegram=tgfun(**{k:v for k,v in opts.items() if k in params})
+          def rows(payload):
+              v=payload.get('providers',[]) if isinstance(payload,dict) else payload
+              if isinstance(v,dict):return [dict(x,slug=k) for k,x in v.items() if isinstance(x,dict)]
+              return v if isinstance(v,list) else []
+          def getids(payload,kind):
+              expected=set(modelsets[kind]); result=set()
+              for r in rows(payload):
+                  if not isinstance(r,dict):continue
+                  m=r.get('models') or []
+                  if isinstance(m,dict):ids=list(m)
+                  else:ids=[x if isinstance(x,str) else x.get('id') or x.get('model') or x.get('name') for x in m if isinstance(x,(str,dict))]
+                  result.update(expected.intersection(x for x in ids if isinstance(x,str)))
+              return result
+          success=True
+          for kind in modelsets:
+              w=getids(web,kind);t=getids(telegram,kind); print('Synthetic provider',kind,'Web UI',len(w),'Telegram',len(t),'expected',len(modelsets[kind]),'same IDs:',w==t)
+              success &= w==t==set(modelsets[kind])
+          print('No actual account, token, external provider, runner restart, or bot contacted.')
+          if not success: raise SystemExit('Stock native picker parity not verified for all synthetic models')
+          print('Stock dynamic picker parity verified for 135 models; no model list pasted into config.')
+          PY
