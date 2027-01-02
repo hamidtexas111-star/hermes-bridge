@@ -1,0 +1,93 @@
+name: Native Hermes Telegram
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/telegram-native.yml']
+permissions:
+  contents: read
+concurrency:
+  group: native-telegram-configuration
+  cancel-in-progress: false
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Connect the native Telegram adapter
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          PASSWORD: ${{ secrets.HERMES_WEBAPP_PASSWORD }}
+        run: |
+          python3 -I - <<'PY'
+          import urllib.request as u, urllib.error as e, http.cookiejar, json, os, re, time
+          origin='https://hermes-bridge-1518610599.designhamid53.workers.dev'
+          token=os.environ.get('TELEGRAM_BOT_TOKEN','').strip()
+          if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token): raise SystemExit('Invalid token format')
+          class NoRedirect(u.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          cli=u.build_opener(u.HTTPCookieProcessor(http.cookiejar.CookieJar()),NoRedirect())
+          def bot(method, data=None):
+              try:
+                  req=u.Request('https://api.telegram.org/bot'+token+'/'+method, data=None if data is None else json.dumps(data).encode(), headers={'Content-Type':'application/json'})
+                  with u.build_opener(NoRedirect()).open(req,timeout=20) as r: d=json.load(r)
+                  if not d.get('ok'): raise ValueError()
+                  return d['result']
+              except Exception: raise SystemExit('Telegram Bot API verification failed: '+method) from None
+          me=bot('getMe'); name=me.get('username','')
+          if not re.fullmatch(r'[A-Za-z0-9_]+',name): raise SystemExit('Bot identity unavailable')
+          print('Validated Telegram bot: @'+name,flush=True)
+          webhook=bot('getWebhookInfo')
+          if webhook.get('url'):
+              bot('deleteWebhook',{'drop_pending_updates':False})
+              print('Switched this bot to native polling without dropping pending updates',flush=True)
+          def req(path,body=None,method=None):
+              headers={'Accept':'application/json','User-Agent':'HermesNativeTelegram/1.0','Origin':origin,'Referer':origin+'/'}
+              if body is not None: headers['Content-Type']='application/json'
+              try:
+                  r=cli.open(u.Request(origin+path,headers=headers,data=None if body is None else json.dumps(body).encode(),method=method),timeout=25)
+                  with r:
+                      try: return r.status,json.loads(r.read(3000000))
+                      except Exception: return r.status,{}
+              except e.HTTPError as err: return err.code,{}
+              except Exception: return 0,{}
+          def login():
+              code,_=req('/auth/password-login',{'provider':'basic','username':'admin','password':os.environ['PASSWORD']})
+              if code not in (200,201,204,302,303): raise SystemExit('Native login failed: '+str(code))
+          def check(path,body=None,method=None):
+              code,d=req(path,body,method)
+              print(method or ('POST' if body is not None else 'GET'),path,code,flush=True)
+              if code not in (200,201,202,204): raise SystemExit('Native request unsuccessful: '+path)
+              return d
+          login()
+          env=check('/api/env?profile=default'); config=check('/api/config?profile=default')
+          if not isinstance(env,dict) or not isinstance(config,dict): raise SystemExit('Unexpected native configuration schema')
+          # Global unrestricted access would expose a terminal-capable agent. Refuse it.
+          g=env.get('GATEWAY_ALLOW_ALL_USERS',{})
+          if isinstance(g,dict) and (g.get('is_set') or g.get('set') or g.get('configured')):
+              if str(g.get('value','')).lower() not in ('false','0','no','off'): raise SystemExit('Existing global allow-all requires review')
+          elif isinstance(g,str) and g.lower() in ('true','1','yes','on'): raise SystemExit('Existing global allow-all requires review')
+          # Native channel configuration; preserve the owner's existing allowlist and pairing records.
+          check('/api/messaging/platforms/telegram?profile=default', {'enabled':True,'env':{'TELEGRAM_BOT_TOKEN':token},'clear_env':['TELEGRAM_ALLOW_ALL_USERS']}, 'PUT')
+          d=check('/api/messaging/platforms/telegram/test?profile=default',{})
+          def connected(d):
+              return isinstance(d,dict) and (d.get('connected') is True or d.get('status')=='connected' or d.get('state')=='connected')
+          if not connected(d):
+              code,_=req('/api/gateway/restart',{})
+              print('Native gateway restart request:',code,flush=True)
+              # In Docker the existing runner's supervisor restarts a stopped gateway.
+              for i in range(24):
+                  time.sleep(10)
+                  code,d=req('/api/messaging/platforms/telegram/test?profile=default',{})
+                  if code==401:
+                      login(); continue
+                  if code==200 and connected(d): break
+              else: raise SystemExit('Native Telegram saved, but live adapter connection is not yet verified')
+          print('Native Telegram adapter connected: @'+name,flush=True)
+          c,pair=req('/api/pairing?profile=default')
+          if c==200 and isinstance(pair,dict):
+              approved=pair.get('approved',[])
+              count=sum(isinstance(x,dict) and x.get('platform')=='telegram' for x in approved) if isinstance(approved,list) else 0
+              print('Existing approved Telegram users:',count,flush=True)
+          print('Native configuration resides in the default durable Hermes profile; no bot token is committed.',flush=True)
+          PY
