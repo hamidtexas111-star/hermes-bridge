@@ -207,9 +207,45 @@ os.chmod(store, 0o600)
 print("carried provider credentials unpacked from the archive")
 PYAUTH
 }
+# Prioritize the existing encrypted runtime checkpoint after native provider,
+# profile or credential-store changes. Watch metadata only; never load, refresh,
+# duplicate, print or replace OAuth tokens. All normal checkpoint limits still apply.
+native_state_stamp() {
+  python3 - "$PROFILE" <<'PYSTAMP'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+homes = [root] + [p for p in (root / "profiles").glob("*") if p.is_dir() and not p.is_symlink()]
+paths = {p / name for p in homes for name in ("config.yaml", ".env", "auth.json")}
+for shared in (root / "shared", root / "runtime-home" / ".hermes" / "shared"):
+    if shared.is_dir() and not shared.is_symlink():
+        paths.update(shared.glob("*.json"))
+h = hashlib.sha256()
+for p in sorted(paths):
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        continue
+    h.update(repr((str(p.relative_to(root)), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)).encode())
+    # The stamp never contains file contents or names in logs.
+print(h.hexdigest())
+PYSTAMP
+}
 snapshot() {
+  local before
+  before=$(native_state_stamp) || before=""
   node node/stability.mjs guard "$WORK" || { echo "::warning::insufficient resources for runtime checkpoint"; return 1; }
-  flock -w 30 "$WORK/runtime.lock" node node/durable-state.mjs save "$PROFILE" "$PROJECT_DIR" "$VAULT" "$WORK"
+  flock -w 30 "$WORK/runtime.lock" node node/durable-state.mjs save "$PROFILE" "$PROJECT_DIR" "$VAULT" "$WORK" || return 1
+  # Confirm only the pre-snapshot stamp, not a later state that may not be in R2.
+  if [[ -n "$before" ]]; then
+    (umask 077; printf '%s\n' "$before" > "$WORK/native-state.stamp.tmp" && mv "$WORK/native-state.stamp.tmp" "$WORK/native-state.stamp") || true
+  fi
+  return 0
+}
+priority_native_checkpoint() {
+  if snapshot; then printf 'ok\n' > "$WORK/profile-backup-status"; else
+    printf 'failed\n' > "$WORK/profile-backup-status"
+    echo "::warning::priority native state checkpoint not verified; retained previous remote head"
+  fi
 }
 # Workspace is included in the same authoritative generation as Hermes.
 project_checkpoint() { return 0; }
@@ -805,6 +841,11 @@ start_omni_checkpoint
 echo "::group::serve"
 started=$SECONDS
 next_backup=$((SECONDS+BACKUP_EVERY))
+# At most one extra native-state checkpoint per ordinary interval (only if dirty).
+# Keep OmniRoute/queue cadence intact, and do not spend extra R2 operations on polling.
+next_native_probe=$SECONDS
+native_changed=0
+native_priority_used=0
 next_beat=$SECONDS
 next_supervise=$((SECONDS+SUPERVISE_EVERY))
 next_owner=$((SECONDS+OWNER_CHECK_EVERY))
@@ -818,7 +859,15 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
      && (( SHIFT_SECONDS > 0 && SECONDS - started >= SHIFT_SECONDS - HANDOVER_LEAD )); then
     if dispatch_successor; then SUCCESSOR_SENT=1; else SUCCESSOR_SENT=2; fi
   fi
+  if (( SECONDS >= next_native_probe )); then
+    next_native_probe=$((SECONDS+10))
+    observed_native=$(native_state_stamp) || observed_native=""
+    saved_native=$(cat "$WORK/native-state.stamp" 2>/dev/null || true)
+    native_changed=0
+    if [[ -n "$observed_native" && "$observed_native" != "$saved_native" ]]; then native_changed=1; fi
+  fi
   if (( SECONDS >= next_backup )); then
+    native_priority_used=0
     echo "periodic backup"
     start_omni_checkpoint
     if [[ -z "${PERIODIC_SAVE_PID:-}" ]] || ! kill -0 "$PERIODIC_SAVE_PID" 2>/dev/null; then
@@ -828,6 +877,19 @@ while (( SHIFT_SECONDS == 0 || SECONDS - started < SHIFT_SECONDS )); do
       echo "::notice::previous data checkpoint is still running"
     fi
     next_backup=$((SECONDS+BACKUP_EVERY))
+  elif (( native_changed == 1 && native_priority_used == 0 && next_backup - SECONDS > 20 )); then
+    if [[ -z "${PERIODIC_SAVE_PID:-}" ]] || ! kill -0 "$PERIODIC_SAVE_PID" 2>/dev/null; then
+      [[ -z "${PERIODIC_SAVE_PID:-}" ]] || wait "$PERIODIC_SAVE_PID" || true
+      observed_native=$(native_state_stamp) || observed_native=""
+      saved_native=$(cat "$WORK/native-state.stamp" 2>/dev/null || true)
+      if [[ -n "$observed_native" && "$observed_native" != "$saved_native" ]]; then
+        native_priority_used=1
+        echo "native provider/profile state changed; prioritizing verified checkpoint"
+        priority_native_checkpoint & PERIODIC_SAVE_PID=$!
+      else
+        native_changed=0
+      fi
+    fi
   fi
   if (( SECONDS >= next_supervise )); then
     next_supervise=$((SECONDS+SUPERVISE_EVERY))
