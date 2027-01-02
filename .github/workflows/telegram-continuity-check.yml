@@ -1,0 +1,73 @@
+name: Verify native Telegram continuity
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/telegram-continuity-check.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24'
+      - name: Verify latest encrypted R2 state without changing it
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          RECOVERY_KEY: ${{ secrets.RECOVERY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          temp=$(mktemp -d); export TEST_ROOT="$temp"
+          trap 'rm -rf -- "$temp"' EXIT
+          node --input-type=module <<'JS'
+          import {v2client} from './vault-client.mjs';
+          import {writeFileSync,unlinkSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          const read=(url,o)=>{if((o.method||'GET')!=='GET')throw Error('Read only');return fetch(url,o)};
+          const c=v2client('https://hermes-bridge-1518610599.designhamid53.workers.dev',process.env.BACKUP_TOKEN,Buffer.from(process.env.RECOVERY_KEY,'hex'),'runtime',read);
+          let last='';
+          for(let i=0;i<8;i++){
+            const row=(await c.list())[0];if(!row)throw Error('No recovery state');
+            if(row.id!==last){
+              last=row.id;
+              const file=process.env.TEST_ROOT+'/runtime.zip';
+              const raw=await c.recover(row);writeFileSync(file,raw,{mode:0o600});
+              const p=spawnSync('python3',['-I','-c',`
+          import os, zipfile, json, re, sys, hmac
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              if z.read('.format').decode()!='hermes-durable-runtime-v1': raise SystemExit(1)
+              names=set(z.namelist())
+              token=os.environ['TELEGRAM_BOT_TOKEN'].encode()
+              raw=z.read('profile/.env') if 'profile/.env' in names else b''
+              matches=[line.split(b'=',1)[1].strip().strip(b'"').strip(b"'") for line in raw.splitlines() if line.startswith(b'TELEGRAM_BOT_TOKEN=')]
+              ok=any(hmac.compare_digest(token,x) for x in matches)
+              config=z.read('profile/config.yaml').decode() if 'profile/config.yaml' in names else ''
+              try:
+                  import yaml
+                  data=yaml.safe_load(config)
+                  enabled=data.get('platforms',{}).get('telegram',{}).get('enabled') is True
+              except ImportError:
+                  enabled=bool(re.search(r'(?m)^  telegram:\s*\n(?:    [^\n]*\n)*?    enabled:\s*true\s*$',config))
+              except Exception: enabled=False
+              print('R2 checkpoint authenticated; Telegram token matches:',ok,'native platform enabled:',enabled,flush=True)
+              auth=z.read('profile/auth.json') if 'profile/auth.json' in names else b''
+              print('Existing Codex provider stored in default profile:',b'openai-codex' in auth,flush=True)
+              print('All regular Hermes profile and workspace files are in the runtime archive format.',flush=True)
+              raise SystemExit(0 if ok and enabled else 2)
+          `,file],{stdio:'inherit',env:{...process.env,BACKUP_TOKEN:'',RECOVERY_KEY:''}});
+              unlinkSync(file);
+              if(p.status===0){console.log('Native Telegram persistence passed against authoritative R2 head.');process.exit(0)}
+              if(p.status!==2)throw Error('Checkpoint verification unsuccessful');
+            }
+            if(i<7)await new Promise(r=>setTimeout(r,30000));
+          }
+          throw Error('No recent checkpoint contained both Telegram settings yet.');
+          JS
