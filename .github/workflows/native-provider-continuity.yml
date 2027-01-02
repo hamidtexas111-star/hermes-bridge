@@ -1,0 +1,146 @@
+name: Audit native provider continuity (no logout)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/native-provider-continuity.yml]
+permissions:
+  contents: read
+concurrency:
+  group: native-provider-continuity-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'hamidtexas111-star/hermes-bridge' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '24'
+      - name: Read configured native catalog without forced refresh
+        env:
+          HERMES_PASSWORD: ${{ secrets.HERMES_WEBAPP_PASSWORD }}
+        run: |
+          python3 -u - <<'PY'
+          import os,json,urllib.request as u,urllib.error as e,http.cookiejar
+          origin='https://hermes-bridge-1518610599.designhamid53.workers.dev'
+          class NoRedirect(u.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          cli=u.build_opener(u.HTTPCookieProcessor(http.cookiejar.CookieJar()),NoRedirect())
+          def req(path,data=None):
+              try:
+                  with cli.open(u.Request(origin+path,data=None if data is None else json.dumps(data).encode(),headers={'Accept':'application/json','Content-Type':'application/json','Origin':origin,'Referer':origin+'/'}),timeout=45) as r:
+                      try: return r.status,json.loads(r.read())
+                      except ValueError: return r.status,{}
+              except e.HTTPError as ex: return ex.code,{}
+              except (OSError,TimeoutError): return 0,{}
+          s,_=req('/auth/password-login',{'provider':'basic','username':'admin','password':os.environ['HERMES_PASSWORD']})
+          if s not in (200,201,302,303,307): raise SystemExit('Native dashboard login status: '+str(s))
+          s,d=req('/api/model/options?profile=default'); print('Native configured catalog HTTP',s)
+          if s!=200: raise SystemExit('Catalog unavailable')
+          def rows(d):
+              v=d.get('providers',[])
+              return [dict(x,id=k) for k,x in v.items() if isinstance(x,dict)] if isinstance(v,dict) else [x for x in v if isinstance(x,dict)]
+          def modelids(p):
+              m=p.get('models') or []
+              return list(m) if isinstance(m,dict) else [x if isinstance(x,str) else x.get('id') or x.get('model') or x.get('name') for x in m if isinstance(x,(str,dict))]
+          rr=rows(d); print('Configured native provider rows:',len(rr))
+          for p in rr:
+              slug=str(p.get('id') or p.get('slug') or p.get('provider') or p.get('name') or '')
+              label=str(p.get('name') or p.get('label') or '')
+              kind='Nous' if 'nous' in (slug+' '+label).lower() else 'OmniRoute' if 'omni' in (slug+' '+label).lower() else 'other'
+              ml=[m for m in modelids(p) if isinstance(m,str)]; print(kind,'advertised models:',len(ml),'OpenAI/Codex labels:',sum('codex' in x.lower() or x.lower().startswith('openai/') for x in ml))
+          s,i=req('/api/model/info?profile=default'); print('Native active model info HTTP',s,'provider is Nous:',i.get('provider')=='nous','provider is OmniRoute:',i.get('provider') in ('omni','omniroute','custom:omni'))
+          s,c=req('/api/config?profile=default'); c=c.get('config',c); print('Native config HTTP',s,'named provider count',len(c.get('providers') or {}))
+          print('Read only: no explicit refresh, no model assignment, no logout.')
+          PY
+      - name: Verify the actual latest encrypted R2 checkpoint offline
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          RECOVERY_KEY: ${{ secrets.RECOVERY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          temp=$(mktemp -d)
+          trap 'rm -rf -- "$temp"' EXIT
+          export AUDIT_TEMP="$temp"
+          node --input-type=module <<'JS'
+          import {v2client} from './vault-client.mjs';
+          import {writeFileSync} from 'node:fs';
+          const get=(url,options={})=>{if((options.method||'GET')!=='GET')throw Error('Read-only audit');return fetch(url,options)};
+          const c=v2client('https://hermes-bridge-1518610599.designhamid53.workers.dev',process.env.BACKUP_TOKEN,Buffer.from(process.env.RECOVERY_KEY,'hex'),'runtime',get);
+          const head=(await c.list())[0]; if(!head)throw Error('No current runtime checkpoint');
+          const bytes=await c.recover(head); writeFileSync(process.env.AUDIT_TEMP+'/runtime.zip',bytes,{flag:'wx',mode:0o600});
+          console.log('Latest authoritative R2 checkpoint authenticated; bytes:',bytes.length);
+          JS
+          unset BACKUP_TOKEN RECOVERY_KEY
+          mkdir -m 700 "$temp/restored"
+          python3 node/durable-state.py unpack "$temp/runtime.zip" "$temp/restored"
+          python3 -I - "$temp" <<'PY'
+          import os,sys,json,zipfile,pathlib
+          t=pathlib.Path(sys.argv[1]); root=t/'restored'/'profile'
+          def readj(p):
+              try: return json.loads(p.read_bytes())
+              except (OSError,ValueError): return {}
+          def material(v):
+              if isinstance(v,dict):
+                  return bool(v.get('refresh_token') and v.get('access_token') and v.get('auth_method')!='anonymous') or any(material(x) for x in v.values())
+              if isinstance(v,list): return any(material(x) for x in v)
+              return False
+          homes=[root]+[p for p in (root/'profiles').glob('*') if p.is_dir() and not p.is_symlink()]
+          count=0; root_cred=False; shared=[]; checked=0
+          with zipfile.ZipFile(t/'runtime.zip') as z:
+              names=set(z.namelist())
+              for h in homes:
+                  a=readj(h/'auth.json'); provider=(a.get('providers') or {}).get('nous',{}) if isinstance(a,dict) else {}; pool=(a.get('credential_pool') or {}).get('nous',[]) if isinstance(a,dict) else []
+                  present=bool(material(provider) or material(pool)); count+=int(present)
+                  if h==root: root_cred=present
+              for name in sorted(names):
+                  if not name.startswith('profile/') or name.endswith('/') or pathlib.PurePosixPath(name).name not in ('auth.json','nous_auth.json','config.yaml','.env'): continue
+                  p=t/'restored'/name
+                  if not p.is_file() or p.is_symlink(): continue
+                  if z.read(name)!=p.read_bytes(): raise SystemExit('Restored credential/config byte mismatch')
+                  if p.stat().st_mode & 0o077: raise SystemExit('Restored credential/config is not private')
+                  checked+=1
+                  if p.name=='nous_auth.json': shared.append((name,material(readj(p))))
+          print('Byte-exact private credential/config files:',checked)
+          print('Profiles with non-guest Nous OAuth material:',count,'default profile:',root_cred)
+          print('Shared Nous OAuth store in encrypted checkpoint:',bool(shared),'non-guest material:',any(v for _,v in shared))
+          print('Shared store under /opt/data/shared:',any(n=='profile/shared/nous_auth.json' for n,_ in shared),'under persistent HOME:',any(n=='profile/runtime-home/.hermes/shared/nous_auth.json' for n,_ in shared))
+          if not (root_cred or any(v for _,v in shared) or count): raise SystemExit('Latest checkpoint has no verified Nous OAuth material')
+          print('Offline restore verified; no credential used against Nous, no production data written.')
+          PY
+      - name: Inspect native picker paths in pinned official image with empty home
+        run: |
+          set -euo pipefail
+          image=$(sed -n 's/^  HERMES_IMAGE: //p' .github/workflows/node.yml | head -1)
+          [[ "$image" =~ ^nousresearch/hermes-agent@sha256:[a-f0-9]{64}$ ]] || { echo 'Expected pinned official image only'; exit 1; }
+          docker pull --quiet "$image"
+          docker run --rm -i --network none --log-driver none --entrypoint python -e HERMES_HOME=/opt/data -e HOME=/opt/data/runtime-home "$image" - <<'PY'
+          import ast,importlib.util,pathlib,os
+          from hermes_constants import get_default_hermes_root
+          from hermes_cli.auth_nous import _nous_shared_auth_dir
+          path=str(_nous_shared_auth_dir()); print('Native default Hermes root stays in persistent mount:',str(get_default_hermes_root()).startswith('/opt/data'))
+          print('Native shared OAuth directory stays in persistent mount:',path.startswith('/opt/data/'),'path:',path if path.startswith('/opt/data/') else 'outside mount')
+          base=pathlib.Path(importlib.util.find_spec('hermes_cli').origin).parent.parent
+          calls={'list_picker_providers','list_authenticated_providers','build_models_payload','send_model_picker','build_model_options'}
+          for folder in ('gateway','hermes_cli'):
+              for f in (base/folder).rglob('*.py'):
+                  if f.name not in ('run.py','slash_commands.py','model.py','models.py','model_switch.py','inventory.py','web_server.py'): continue
+                  try: tree=ast.parse(f.read_text())
+                  except (OSError,SyntaxError): continue
+                  for fun in ast.walk(tree):
+                      if not isinstance(fun,(ast.FunctionDef,ast.AsyncFunctionDef)): continue
+                      if 'model' not in fun.name and 'picker' not in fun.name: continue
+                      for call in ast.walk(fun):
+                          if not isinstance(call,ast.Call): continue
+                          name=call.func.id if isinstance(call.func,ast.Name) else call.func.attr if isinstance(call.func,ast.Attribute) else ''
+                          if name not in calls: continue
+                          maxarg=next((ast.unparse(k.value) for k in call.keywords if k.arg=='max_models'),'native default')
+                          print(folder+'/'+f.name,fun.name,'->',name,'max_models:',maxarg)
+          print('No production state, provider network, bot login or OAuth calls in this inspection.')
+          PY
